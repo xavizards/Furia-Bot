@@ -373,8 +373,8 @@ function dataPartida(data) {
 }
 
 async function placarFuria(detalhado = false) {
-  const partidas = await consultarCito('/live');
-
+const partidas = await consultarCito('/live', 5000);
+  
   const partida = partidas.find(m =>
     nomeTime(m, 'team1') === 'FURIA' ||
     nomeTime(m, 'team2') === 'FURIA'
