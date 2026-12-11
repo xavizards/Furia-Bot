@@ -69,6 +69,7 @@ async function connectWhatsApp() {
   });
 
   sock.ev.on('creds.update', saveCreds);
+  sock.ev.on('messages.upsert', receberComandos);
 
   sock.ev.on('connection.update', async update => {
     const { connection, lastDisconnect, qr } = update;
@@ -275,4 +276,339 @@ if (PASSWORD) {
 app.get('/', (req, res) => {
   res.sendFile(path.resolve('panel.html'));
 });
+
+// ===== COMANDOS DO WHATSAPP =====
+
+const cacheComandos = new Map();
+const consultasPendentes = new Map();
+
+async function consultarCito(endpoint, ttl = 60000) {
+  const salvo = cacheComandos.get(endpoint);
+
+  if (salvo && Date.now() - salvo.hora < ttl) {
+    return salvo.dados;
+  }
+
+  if (consultasPendentes.has(endpoint)) {
+    return consultasPendentes.get(endpoint);
+  }
+
+  const consulta = (async () => {
+    if (!API_KEY || !/^cito_[a-zA-Z0-9_-]+$/.test(API_KEY)) {
+      throw new Error('Chave da API inválida.');
+    }
+
+    const response = await fetch(
+      'https://api.citoapi.com/api/v1/cs2' + endpoint,
+      {
+        headers: { 'x-api-key': API_KEY },
+        signal: AbortSignal.timeout(10000)
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error('API indisponível: ' + response.status);
+    }
+
+    const json = await response.json();
+
+    if (!Array.isArray(json.data)) {
+      throw new Error('Resposta inesperada da API.');
+    }
+
+    cacheComandos.set(endpoint, {
+      hora: Date.now(),
+      dados: json.data
+    });
+
+    return json.data;
+  })();
+
+  consultasPendentes.set(endpoint, consulta);
+
+  try {
+    return await consulta;
+  } finally {
+    consultasPendentes.delete(endpoint);
+  }
+}
+
+function nomeTime(partida, lado) {
+  return String(
+    partida[lado + 'Name'] ||
+    partida[lado]?.name ||
+    'A DEFINIR'
+  ).toUpperCase();
+}
+
+function campeonato(partida) {
+  return String(
+    partida.eventName ||
+    partida.event?.name ||
+    'CS2'
+  ).toUpperCase();
+}
+
+function furiaPrimeiro(partida) {
+  return nomeTime(partida, 'team1') === 'FURIA';
+}
+
+function adversario(partida) {
+  return nomeTime(
+    partida,
+    furiaPrimeiro(partida) ? 'team2' : 'team1'
+  );
+}
+
+function dataPartida(data) {
+  if (!data || !Number.isFinite(Date.parse(data))) {
+    return 'Data a definir';
+  }
+
+  return new Date(data).toLocaleString('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    dateStyle: 'short',
+    timeStyle: 'short'
+  });
+}
+
+async function placarFuria(detalhado = false) {
+  const partidas = await consultarCito('/live');
+
+  const partida = partidas.find(m =>
+    nomeTime(m, 'team1') === 'FURIA' ||
+    nomeTime(m, 'team2') === 'FURIA'
+  );
+
+  if (!partida) {
+    return '🐆 Nenhuma partida da FURIA ao vivo no momento.';
+  }
+
+  const primeiro = furiaPrimeiro(partida);
+  const lado = primeiro ? 'team1' : 'team2';
+  const outro = primeiro ? 'team2' : 'team1';
+
+  const mapas = partida.score || {
+    team1: partida.team1Score,
+    team2: partida.team2Score
+  };
+
+  const rounds = partida.currentMapScore || {};
+
+  const mapa = String(
+    partida.currentMap || 'A DEFINIR'
+  ).replace(/^de_/, '').toUpperCase();
+
+  const placar =
+    campeonato(partida) + ' | ' +
+    sup(mapas[lado] ?? 0) +
+    'FURIA ' + (rounds[lado] ?? '?') +
+    ' x ' + (rounds[outro] ?? '?') +
+    ' ' + adversario(partida) +
+    sup(mapas[outro] ?? 0) +
+    ' | ' + mapa;
+
+  if (!detalhado) return placar;
+
+  return [
+    '🐆 *FURIA AO VIVO*',
+    '',
+    '🏆 ' + campeonato(partida),
+    '⚔️ FURIA x ' + adversario(partida),
+    '🗺️ Mapa: ' + mapa,
+    '🎯 Round: ' + (partida.currentRound ?? '?'),
+    '',
+    placar
+  ].join('\n');
+}
+
+async function proximoJogoFuria() {
+  const partidas = await consultarCito(
+    '/teams/furia/upcoming?limit=1',
+    600000
+  );
+
+  const partida = partidas[0];
+
+  if (!partida) {
+    return '🐆 Nenhum próximo jogo da FURIA confirmado.';
+  }
+
+  return [
+    '🐆 *PRÓXIMO JOGO DA FURIA*',
+    '',
+    '🏆 ' + campeonato(partida),
+    '⚔️ FURIA x ' + adversario(partida),
+    '📅 ' + dataPartida(partida.startsAt),
+    '🎮 MD' + (partida.bestOf || '?'),
+    '',
+    'Horário de Brasília.'
+  ].join('\n');
+}
+
+async function ultimoResultadoFuria() {
+  const partidas = await consultarCito(
+    '/teams/furia/results?limit=1',
+    300000
+  );
+
+  const partida = partidas[0];
+
+  if (!partida) {
+    return 'Nenhum resultado encontrado.';
+  }
+
+  const primeiro = furiaPrimeiro(partida);
+
+  const a = primeiro
+    ? partida.team1Score ?? partida.score?.team1
+    : partida.team2Score ?? partida.score?.team2;
+
+  const b = primeiro
+    ? partida.team2Score ?? partida.score?.team2
+    : partida.team1Score ?? partida.score?.team1;
+
+  const resultado =
+    typeof a !== 'number' || typeof b !== 'number'
+      ? 'Resultado indisponível'
+      : a > b
+        ? '✅ VITÓRIA'
+        : a < b
+          ? '❌ DERROTA'
+          : '🤝 EMPATE';
+
+  return [
+    '🐆 *ÚLTIMO RESULTADO*',
+    '',
+    '🏆 ' + campeonato(partida),
+    'FURIA ' + (a ?? '?') + ' x ' +
+      (b ?? '?') + ' ' + adversario(partida),
+    '',
+    resultado,
+    '📅 ' + dataPartida(partida.startsAt)
+  ].join('\n');
+}
+
+async function receberComandos(evento) {
+  if (evento.type !== 'notify') return;
+
+  for (const msg of evento.messages) {
+    const jid = msg.key.remoteJid;
+
+    if (!jid || jid !== groupId || !connected) continue;
+
+    const conteudo =
+      msg.message?.ephemeralMessage?.message ||
+      msg.message;
+
+    const texto = (
+      conteudo?.conversation ||
+      conteudo?.extendedTextMessage?.text ||
+      ''
+    ).trim().toLowerCase();
+
+    const comandos = [
+      '/placar', '/furia', '/proximo',
+      '/resultado', '/iniciar', '/parar',
+      '/status', '/ajuda'
+    ];
+
+    if (!comandos.includes(texto)) continue;
+
+    let resposta = '';
+
+    try {
+      switch (texto) {
+
+        case '/placar':
+          resposta = await placarFuria();
+          break;
+
+        case '/furia':
+          resposta = await placarFuria(true);
+          break;
+
+        case '/proximo':
+          resposta = await proximoJogoFuria();
+          break;
+
+        case '/resultado':
+          resposta = await ultimoResultadoFuria();
+          break;
+
+        case '/iniciar':
+          if (!msg.key.fromMe) {
+            resposta = '🔒 Comando exclusivo do responsável pelo bot.';
+            break;
+          }
+
+          if (!API_KEY || !/^cito_[a-zA-Z0-9_-]+$/.test(API_KEY)) {
+            resposta = '⚠️ Configure a chave da API primeiro.';
+            break;
+          }
+
+          monitoring = true;
+          resposta = '🟢 Monitoramento da FURIA ativado!';
+          break;
+
+        case '/parar':
+          if (!msg.key.fromMe) {
+            resposta = '🔒 Comando exclusivo do responsável pelo bot.';
+            break;
+          }
+
+          monitoring = false;
+          status = 'Monitoramento pausado';
+          resposta = '🔴 Monitoramento da FURIA pausado!';
+          break;
+
+        case '/status':
+          resposta = [
+            '🐆 *STATUS DO FURIA BOT*',
+            '',
+            '✅ WhatsApp conectado',
+            monitoring
+              ? '🟢 Monitoramento ativo'
+              : '🔴 Monitoramento pausado',
+            '',
+            'FURIA BOT v1.1'
+          ].join('\n');
+          break;
+
+        case '/ajuda':
+          resposta = [
+            '🐆 *FURIA BOT — COMANDOS*',
+            '',
+            '/placar - Placar ao vivo',
+            '/furia - Detalhes da partida',
+            '/proximo - Próximo jogo',
+            '/resultado - Último resultado',
+            '/iniciar - Ativar monitoramento',
+            '/parar - Pausar monitoramento',
+            '/status - Status do bot',
+            '/ajuda - Lista de comandos',
+            '',
+            'FURIA BOT | CS2'
+          ].join('\n');
+          break;
+      }
+
+    } catch {
+      resposta = '⚠️ Não foi possível consultar os dados. Tente novamente mais tarde.';
+    }
+
+    if (resposta) {
+      try {
+        await sock.sendMessage(jid, {
+          text: resposta
+        }, { quoted: msg });
+      } catch {
+        console.error('Falha ao responder comando.');
+      }
+    }
+  }
+}
+
+// ===== FIM DOS COMANDOS =====
+
 
