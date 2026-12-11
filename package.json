@@ -1,0 +1,14 @@
+
+{
+  "name": "furia-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bot de placares da FURIA para WhatsApp Business",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": "22.x"
+  }
+}
