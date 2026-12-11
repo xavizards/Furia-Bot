@@ -272,3 +272,7 @@ if (PASSWORD) {
     console.error(error.message);
   });
 }
+app.get('/', (req, res) => {
+  res.sendFile(path.resolve('panel.html'));
+});
+
