@@ -1,0 +1,343 @@
+
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FURIA BOT</title>
+
+<style>
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: #0a0a0a;
+  color: #ffffff;
+  font-family: Arial, sans-serif;
+}
+
+main {
+  max-width: 600px;
+  margin: auto;
+  padding: 24px;
+}
+
+h1 {
+  font-size: 32px;
+  letter-spacing: -1px;
+  margin-bottom: 4px;
+}
+
+h2 { font-size: 18px; }
+
+p {
+  color: #999;
+  line-height: 1.5;
+}
+
+.card {
+  background: #151515;
+  border: 1px solid #292929;
+  border-radius: 16px;
+  padding: 22px;
+  margin: 18px 0;
+}
+
+button, select {
+  width: 100%;
+  padding: 14px;
+  margin-top: 10px;
+  border-radius: 8px;
+  font-size: 14px;
+  border: 1px solid #333;
+}
+
+button {
+  background: #fff;
+  color: #111;
+  font-weight: bold;
+  cursor: pointer;
+}
+
+button:hover { opacity: .85; }
+
+button:disabled {
+  opacity: .35;
+  cursor: not-allowed;
+}
+
+select {
+  background: #222;
+  color: #fff;
+}
+
+.green {
+  background: #25d366;
+  border-color: #25d366;
+}
+
+.secondary {
+  background: #222;
+  color: #fff;
+}
+
+.red {
+  background: #391818;
+  color: #ff7777;
+}
+
+#qr {
+  width: 240px;
+  max-width: 100%;
+  display: block;
+  margin: 20px auto;
+  border-radius: 10px;
+}
+
+#qr[hidden] { display: none; }
+
+#connection {
+  font-weight: bold;
+  color: #eab308;
+}
+
+#lastMessage {
+  padding: 16px;
+  background: #202020;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+#feedback {
+  color: #a3e635;
+  overflow-wrap: anywhere;
+}
+
+small { color: #777; }
+</style>
+</head>
+
+<body>
+<main>
+
+<h1>FURIA BOT</h1>
+<p>Central de monitoramento CS2</p>
+
+<div class="card">
+  <h2>01. WhatsApp Business</h2>
+
+  <p id="connection">Aguardando conexão...</p>
+
+  <img id="qr" alt="QR Code do WhatsApp" hidden>
+
+  <p id="instructions">
+    Abra o WhatsApp Business no celular.
+    Acesse Aparelhos conectados e escaneie
+    o QR Code quando aparecer.
+  </p>
+</div>
+
+<div class="card">
+  <h2>02. Grupo de destino</h2>
+
+  <button id="loadGroups" onclick="loadGroups()">
+    Buscar meus grupos
+  </button>
+
+  <select id="groups">
+    <option value="">Selecione um grupo</option>
+  </select>
+
+  <button class="secondary"
+    id="saveGroup" onclick="saveGroup()">
+    Salvar grupo
+  </button>
+
+  <p id="selectedGroup">Nenhum grupo salvo.</p>
+
+  <button class="secondary"
+    id="testButton" onclick="action('/test')">
+    Enviar mensagem de teste
+  </button>
+</div>
+
+<div class="card">
+  <h2>03. Monitoramento da FURIA</h2>
+
+  <p id="status">Carregando...</p>
+
+  <button class="green"
+    id="startButton" onclick="action('/start')">
+    Iniciar monitoramento
+  </button>
+
+  <button class="red"
+    id="stopButton" onclick="action('/stop')">
+    Pausar monitoramento
+  </button>
+</div>
+
+<div class="card">
+  <h2>04. Último placar enviado</h2>
+
+  <div id="lastMessage">
+    Nenhuma mensagem enviada.
+  </div>
+</div>
+
+<p id="feedback" role="status"></p>
+
+<small>FURIA BOT v1.0 | Counter-Strike 2</small>
+
+</main>
+
+<script>
+const el = id => document.getElementById(id);
+let groupNames = {};
+
+function feedback(message) {
+  el('feedback').textContent = message;
+}
+
+async function request(url, body) {
+  const options = {
+    cache: 'no-store',
+    credentials: 'same-origin'
+  };
+
+  if (body !== undefined) {
+    options.method = 'POST';
+    options.headers = {
+      'Content-Type': 'application/json',
+      'X-Bot-Panel': '1'
+    };
+    options.body = JSON.stringify(body);
+  }
+
+  const response = await fetch(url, options);
+
+  if (!response.ok) {
+    const error = await response.json()
+      .catch(() => ({}));
+
+    throw new Error(
+      error.error || 'Erro HTTP ' + response.status
+    );
+  }
+
+  return response.json();
+}
+
+async function refresh() {
+  try {
+    const data = await request('/status');
+
+    el('connection').textContent = data.connected
+      ? 'WhatsApp conectado!'
+      : 'WhatsApp desconectado';
+
+    el('connection').style.color = data.connected
+      ? '#25d366'
+      : '#eab308';
+
+    const qr = el('qr');
+
+    if (!data.connected &&
+        data.qrCode &&
+        data.qrCode.startsWith('data:image/png;base64,')) {
+      qr.src = data.qrCode;
+      qr.hidden = false;
+    } else {
+      qr.hidden = true;
+      qr.removeAttribute('src');
+    }
+
+    el('instructions').hidden = data.connected;
+
+    el('status').textContent = data.status;
+
+    el('lastMessage').textContent =
+      data.lastMessage || 'Nenhuma mensagem enviada.';
+
+    el('selectedGroup').textContent = data.groupId
+      ? 'Grupo salvo: ' +
+        (groupNames[data.groupId] || data.groupId)
+      : 'Nenhum grupo salvo.';
+
+    el('loadGroups').disabled = !data.connected;
+
+    el('saveGroup').disabled =
+      !data.connected || data.monitoring;
+
+    el('testButton').disabled =
+      !data.connected || !data.groupId;
+
+    el('startButton').disabled =
+      !data.connected || !data.groupId ||
+      data.monitoring;
+
+    el('stopButton').disabled = !data.monitoring;
+
+  } catch (error) {
+    el('status').textContent = error.message;
+  }
+}
+
+async function loadGroups() {
+  try {
+    const groups = await request('/groups');
+    const select = el('groups');
+
+    select.replaceChildren(
+      new Option('Selecione um grupo', '')
+    );
+
+    groupNames = {};
+
+    for (const group of groups) {
+      groupNames[group.id] = group.name;
+      select.add(new Option(group.name, group.id));
+    }
+
+    feedback(groups.length + ' grupos encontrados.');
+
+  } catch (error) {
+    feedback(error.message);
+  }
+}
+
+async function saveGroup() {
+  const id = el('groups').value;
+
+  if (!id) {
+    feedback('Selecione um grupo primeiro.');
+    return;
+  }
+
+  try {
+    await request('/group', { id });
+    feedback('Grupo salvo com sucesso!');
+    await refresh();
+
+  } catch (error) {
+    feedback(error.message);
+  }
+}
+
+async function action(url) {
+  try {
+    await request(url, {});
+    feedback('Operação realizada com sucesso!');
+    await refresh();
+
+  } catch (error) {
+    feedback(error.message);
+  }
+}
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+
