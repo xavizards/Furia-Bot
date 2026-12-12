@@ -105,8 +105,8 @@ async function connectWhatsApp() {
   });
 }
 
-async function pollMatches() {
-  if (!monitoring || !connected || !groupId || busy) return;
+async function pollMatchesCito() {
+if (!monitoring || !connected || !groupId || busy) return;
 
   busy = true;
 
