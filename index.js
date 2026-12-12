@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 
-// FURIA BOT v2.3 — DRAFT5, sem Cito API
+// FURIA BOT v2.6 — DRAFT5, sem Cito API
 const app = express();
 const PORT = process.env.PORT || 3000;
 const PASSWORD = process.env.ADMIN_PASSWORD;
@@ -31,13 +31,15 @@ const sameMatch = saved.matchId === match.id;
 let groupId = typeof saved.groupId === 'string' && saved.groupId.endsWith('@g.us') ? saved.groupId : '';
 let sock, qrCode = '', connected = false, monitoring = false, groups = [];
 let status = 'Aguardando conexão...';
-let lastMessage = sameMatch ? String(saved.lastMessage || '') : '';
+let lastMessage = sameMatch ? withoutSource(saved.lastMessage) : '';
 let snapshot = sameMatch ? saved.snapshot || null : null;
 const scores = new Map(sameMatch ? Object.entries(saved.scores || {}) : []);
 let sentKey = sameMatch ? String(saved.sentKey || '') : '';
 let lastRound = sameMatch ? saved.lastRound || null : null;
+if (lastRound) delete lastRound.commentary;
 let lastNotice = sameMatch ? saved.lastNotice || null : null;
-let narration = saved.narration === true;
+if (lastNotice) lastNotice.text = withoutSource(lastNotice.text);
+let narration = saved.narration !== false;
 const noticeKeys = new Set(sameMatch && Array.isArray(saved.noticeKeys) ? saved.noticeKeys.slice(-200) : []);
 let ws = null, wsReady = false, retryAt = 0, watchdog = null;
 let roundQueue = Promise.resolve();
@@ -56,6 +58,7 @@ function persist() {
     fs.renameSync(stateFile + '.tmp', stateFile);
   } catch { console.warn('Não foi possível salvar o estado do bot.'); }
 }
+function withoutSource(text) { return String(text || '').replace(/(?:^|\r?\n)[ \t]*Fonte:[ \t]*DRAFT5[ \t]*(?=\r?\n|$)/gi, '').trim(); }
 function sup(n) { return String(n).replace(/\d/g, d => '⁰¹²³⁴⁵⁶⁷⁸⁹'[Number(d)]); }
 function normalize(s) { return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim(); }
 function age(s) { return Math.max(0, Math.floor((Date.now() - s.receivedAt) / 1000)); }
@@ -150,7 +153,7 @@ async function processFeed(data, client) {
   const description = cleanFeed(data.description);
   const team = cleanFeed(data.featuredTeam?.teamName);
   const text = [type + (team ? ' | ' + team : ''), description,
-    'Até então: ' + lastKnownText(), 'Fonte: DRAFT5'].filter(Boolean).join('\n');
+    'Até então: ' + lastKnownText()].filter(Boolean).join('\n');
   const target = groupId;
   const key = target + ':' + match.id + ':notice:' + (data.id ?? (stamp + ':' + type + ':' + description));
   if (noticeKeys.has(key)) return;
@@ -165,7 +168,7 @@ async function processFeed(data, client) {
 }
 function roundReply() {
   const lines = [scoreReply()];
-  if (lastRound?.description) lines.push('Último comentário recebido: ' + lastRound.description, 'Fonte: DRAFT5');
+  if (lastRound?.description) lines.push('Último comentário: ' + lastRound.description);
   if (lastNotice && (!lastRound || (lastNotice.stamp && lastRound.stamp ? lastNotice.stamp >= lastRound.stamp : lastNotice.receivedAt >= lastRound.receivedAt))) {
     lines.push('Último aviso recebido: ' + lastNotice.type, lastNotice.text);
   }
@@ -203,7 +206,7 @@ async function processRound(data, client) {
   status = 'DRAFT5 conectado | ' + map;
   const target = groupId, key = target + ':' + match.id + ':' + text;
   if (!monitoring || !connected || !target || ws !== client || key === sentKey) return;
-  const outgoing = narration && lastRound?.description ? text + '\n\n' + lastRound.description + '\nFonte: DRAFT5' : text;
+  const outgoing = narration && lastRound?.description ? text + '\n\n' + lastRound.description : text;
   await sock.sendMessage(target, { text: outgoing });
   sentKey = key; lastMessage = outgoing; persist();
   if (known && finalMap({ furia, enemy }) && (f + Number(furia > enemy) >= 2 || e + Number(enemy > furia) >= 2)) {
@@ -270,6 +273,110 @@ async function readPage(url, ttl = 30000) {
   pending.set(url, job);
   try { return await job; } finally { pending.delete(url); }
 }
+// Mapas, vetos e informações da partida — HTML público do DRAFT5.
+// Os rounds continuam vindo do WebSocket, não da tabela HTML desatualizada.
+const mapLabel = name => String(name || '').replace(/^de_/i, '').toUpperCase();
+const mapDisplay = name => name === 'DUST2' ? 'Dust2' : name.charAt(0) + name.slice(1).toLowerCase();
+function escapeRegex(text) { return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+function parseMatchDetails(text) {
+  const result = { format: '', type: '', stage: '', note: '', maps: [], vetos: [] };
+  if (/Nenhuma partida encontrada|Partida não encontrada/i.test(text)) return result;
+  const info = text.match(/\bInformações\s+Formato\s+(MD\s*\d+)\s+Tipo\s+(LAN|Online)\s*(.*?)(?=\s+(?:Mapas|Informações\s+Formato|Vetos|Highlights|Line Up|Confrontos diretos|Resultados recentes)\b|$)/i);
+  if (info) {
+    result.format = info[1].replace(/\s/g, '').toUpperCase();
+    result.type = /^lan$/i.test(info[2]) ? 'LAN' : 'Online';
+    const detail = info[3].trim().slice(0, 220);
+    const stage = detail.match(/^((?:Semifinal|Final|Quartas(?: de final)?|Oitavas(?: de final)?|Grande final|Round|Rodada|Fase|Grupo|Playoffs)[^.!?]*?)(?=\s+(?:Perdedor|Vencedor|Ganhador|Quem)\b|[.!?]|$)/i);
+    result.stage = stage ? stage[1].trim() : '';
+    result.note = (stage ? detail.slice(stage[0].length) : detail).replace(/^[.\s]+/, '').trim();
+  }
+  // A página pode repetir as seções para desktop e mobile.
+  for (const block of text.matchAll(/\bMapas\s+(.*?)(?=\s+(?:Informações\s+Formato|Vetos|Highlights|Line Up|Confrontos diretos|Resultados recentes)\b|$)/gi)) {
+    for (const item of block[1].matchAll(/\b(de_[a-z0-9_]+)\s+(?:PICK\s+)?(\d{1,2})\s*x\s*(?:PICK\s+)?(\d{1,2})\b/gi)) {
+      const name = mapLabel(item[1]);
+      if (!result.maps.some(m => m.name === name)) result.maps.push({ name, a: Number(item[2]), b: Number(item[3]) });
+    }
+  }
+  const veto = text.match(/\bVetos\s+(.*?)(?=\s+(?:Highlights|Line Up|Confrontos diretos|Resultados recentes|Informações\s+Formato|Mapas\s+de_)\b|$)/i);
+  if (veto) {
+    const teams = ['FURIA', match.opponent].map(escapeRegex).join('|');
+    const rx = new RegExp('(?:\\b(' + teams + ')\\s+(vetou|escolheu)\\s+|\\b(Restou)\\s+)(de_[a-z0-9_]+)\\b', 'gi');
+    for (const v of veto[1].matchAll(rx)) {
+      const item = { team: v[1]?.toUpperCase() || '', action: v[3] ? 'restou' : v[2].toLowerCase(), name: mapLabel(v[4]) };
+      if (!result.vetos.some(x => x.team === item.team && x.action === item.action && x.name === item.name)) result.vetos.push(item);
+    }
+  }
+  return result;
+}
+let lastDetails = null;
+async function getMatchDetails() {
+  try {
+    const parsed = parseMatchDetails(await readPage(matchUrl));
+    if (parsed.format || parsed.maps.length || parsed.vetos.length) {
+      const old = lastDetails?.details;
+      // Se o HTML vier parcial, preserve apenas os metadados estáveis já conhecidos.
+      if (old) {
+        for (const key of ['format','type','stage','note']) if (!parsed[key]) parsed[key] = old[key];
+        if (!parsed.vetos.length) parsed.vetos = old.vetos;
+      }
+      lastDetails = { details: parsed, stale: false };
+      return lastDetails;
+    }
+  } catch { /* conserva a última leitura, se houver */ }
+  if (lastDetails) return { ...lastDetails, stale: true };
+  return { details: { format:'', type:'', stage:'', note:'', maps:[], vetos:[] }, stale: true };
+}
+function formatMaps(details) {
+  const order = details.maps.length ? details.maps.map(m => m.name) : match.maps;
+  const lines = ['🗺️ *MAPAS DA PARTIDA*'];
+  if (!details.maps.length) lines.push('Ordem cadastrada no bot; aguardando confirmação na página.');
+  for (const [i, name] of order.entries()) {
+    const page = details.maps.find(m => m.name === name);
+    const pick = details.vetos.find(v => v.name === name && v.action === 'escolheu');
+    const decider = details.vetos.some(v => v.name === name && v.action === 'restou');
+    let score = scores.get(name), source = 'último round recebido';
+    if (!score && name === 'CACHE' && fallbackNeeded() && match.id === 47830) {
+      score = { furia: observedFallback.furia, enemy: observedFallback.enemy }; source = 'referência do print';
+    }
+    const pageScore = page && (page.a > 0 || page.b > 0) ? { furia: match.furiaIsTeamA ? page.a : page.b, enemy: match.furiaIsTeamA ? page.b : page.a } : null;
+    // Preferir a leitura mais avançada quando os dois lados são compatíveis.
+    if (pageScore && (!score || (pageScore.furia >= score.furia && pageScore.enemy >= score.enemy && pageScore.furia + pageScore.enemy > score.furia + score.enemy))) {
+      score = pageScore; source = 'placar publicado na página';
+    }
+    const isFinal = finalMap(score);
+    const summary = score ? `FURIA ${score.furia} x ${score.enemy} ${match.opponent}` : 'Sem placar confirmado';
+    lines.push(`${i+1}. *${mapDisplay(name)}*${pick ? ' — escolha: ' + pick.team : decider ? ' — decisivo' : ''}`,
+      '   ' + summary + (score ? ` (${isFinal ? 'encerrado; ' : ''}${source})` : ''));
+  }
+  return lines.join('\n');
+}
+function formatVetos(details) {
+  const lines = ['🚫 *VETOS E ESCOLHAS*'];
+  if (!details.vetos.length) lines.push('O DRAFT5 ainda não disponibilizou vetos legíveis nesta consulta.');
+  for (const [i, v] of details.vetos.entries()) {
+    const name = mapDisplay(v.name);
+    lines.push(`${i+1}. ${v.action === 'restou' ? '🔹 Restou ' + name : (v.action === 'vetou' ? '❌ ' : '✅ ') + v.team + ' ' + v.action + ' ' + name}`);
+  }
+  return lines.join('\n');
+}
+function formatMatchInfo(details) {
+  const lines = ['ℹ️ *INFORMAÇÕES DA PARTIDA*'];
+  lines.push('Formato: ' + (details.format || 'Não confirmado'), 'Tipo: ' + (details.type || 'Não confirmado'));
+  if (details.stage) lines.push('Fase: ' + details.stage);
+  if (details.note) lines.push(details.note);
+  return lines.join('\n');
+}
+async function matchDetailsReply(command) {
+  const { details, stale } = await getMatchDetails();
+  const parts = command === '/mapas' ? [formatMaps(details)] : command === '/vetos' ? [formatVetos(details)] : [
+    `🐆 *FURIA BOT*\n${match.event}\nFURIA x ${match.opponent}`,
+    scoreReply(), formatMatchInfo(details), formatMaps(details), formatVetos(details)
+  ];
+  if (stale) parts.push('Informações da página indisponíveis ou da última consulta bem-sucedida.');
+  parts.push(matchUrl);
+  return parts.join('\n\n');
+}
+
 function parseKD(text, names) {
   const start = text.search(/Estatísticas da partida/i);
   if (start < 0) return [];
@@ -333,7 +440,7 @@ async function receberComandos(evento) {
     const conteudo = msg.message?.ephemeralMessage?.message || msg.message;
     const text = (conteudo?.conversation || conteudo?.extendedTextMessage?.text || '').trim();
     const [cmd, ...args] = normalize(text).split(/\s+/);
-    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/kd','/round','/narracao'].includes(cmd)) continue;
+    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/kd','/round','/narracao','/mapas','/vetos'].includes(cmd)) continue;
     const key = jid + ':' + msg.key.id;
     if (msg.key.id && handled.has(key)) continue;
     if (msg.key.id) { handled.add(key); if (handled.size > 1000) handled.delete(handled.values().next().value); }
@@ -356,7 +463,7 @@ async function receberComandos(evento) {
           narration = option === 'on'; persist();
           resposta = 'Narração ' + (narration ? 'ativada.' : 'desativada.'); break;
         }
-        case '/furia': resposta = `🐆 *FURIA BOT | DRAFT5*\n${match.event}\nFURIA x ${match.opponent}\n\n${scoreReply()}\n\n${status}\n${matchUrl}`; break;
+        case '/furia': case '/mapas': case '/vetos': resposta = await matchDetailsReply(cmd); break;
         case '/proximo': resposta = '📅 *PRÓXIMOS JOGOS DA FURIA*\nConfira o calendário atualizado:\n' + teamUrl + '/proximas-partidas'; break;
         case '/resultado': resposta = await recentReply(); break;
         case '/iniciar':
@@ -364,8 +471,8 @@ async function receberComandos(evento) {
           if (!msg.key.fromMe) { resposta = '🔒 Comando exclusivo do responsável pelo bot.'; break; }
           setMonitoring(cmd === '/iniciar');
           resposta = monitoring ? '🟢 Monitoramento da FURIA ativado!' : '🔴 Monitoramento da FURIA pausado!'; break;
-        case '/status': resposta = `🐆 *FURIA BOT v2.3*\nWhatsApp conectado\n${status}\nFonte: DRAFT5\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}`; break;
-        case '/ajuda': resposta = [ '🐆 *FURIA BOT — COMANDOS*', '', '/placar - Último placar recebido', '/furia - Detalhes da partida', '/proximo - Calendário', '/resultado - Último resultado', '/adr ou /kd - K/D dos jogadores', '/adr furia - K/D da FURIA', '/adr fallen - K/D do FalleN', '/socorro - Suporte emocional', '/round - Último comentário e aviso recebido', '/narracao on ou off - Comentários junto ao placar (responsável)', '/iniciar - Ativar monitoramento (responsável)', '/parar - Pausar monitoramento (responsável)', '/status - Status do bot', '/ajuda - Lista de comandos' ].join('\n'); break;
+        case '/status': resposta = `🐆 *FURIA BOT v2.6*\nWhatsApp conectado\n${status}\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}`; break;
+        case '/ajuda': resposta = [ '🐆 *FURIA BOT — COMANDOS*', '', '/placar - Último placar recebido', '/furia - Placar, formato, fase, mapas e vetos', '/mapas - Mapas, escolhas e placares', '/vetos - Ordem dos vetos e escolhas', '/proximo - Calendário', '/resultado - Último resultado', '/adr ou /kd - K/D dos jogadores', '/adr furia - K/D da FURIA', '/adr fallen - K/D do FalleN', '/socorro - Suporte emocional', '/round - Último comentário e aviso recebido', '/narracao on ou off - Comentários junto ao placar (responsável)', '/iniciar - Ativar monitoramento (responsável)', '/parar - Pausar monitoramento (responsável)', '/status - Status do bot', '/ajuda - Lista de comandos' ].join('\n'); break;
       }
     } catch { resposta = '⚠️ Não foi possível consultar o DRAFT5 agora.\n' + (['/adr','/kd','/placar','/furia','/round'].includes(cmd) ? scoreReply(true) : matchUrl); }
     if (resposta && connected && jid === groupId) {
