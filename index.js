@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 
-// FURIA BOT v3.1.2 — DRAFT5, sem Cito API
+// FURIA BOT v3.1.3 — DRAFT5, sem Cito API
 const app = express();
 const PORT = process.env.PORT || 3000;
 const PASSWORD = process.env.ADMIN_PASSWORD;
@@ -588,9 +588,49 @@ function socorroReply(nome) {
   return `Calma ${nome}, o fallen não vai aposentar esse ano` +
     (torcidaFrases[index] ? '\n' + torcidaFrases[index] : '');
 }
+// /ban: votação simbólica, sem remover participantes do grupo.
+const banVotes = new Map();
+const BAN_TTL = 10 * 60 * 1000;
+function banJid(value) {
+  const id = String(value || '').replace(/:\d+@/, '@');
+  return /^\d+@(s\.whatsapp\.net|lid)$/.test(id) ? id : '';
+}
+function banReply(msg, conteudo, jid, args, ownId) {
+  const context = conteudo?.extendedTextMessage?.contextInfo || {};
+  const tagged = [...new Set((context.mentionedJid || []).map(banJid).filter(Boolean))];
+  const quoted = context.stanzaId ? banJid(context.participant) : '';
+  const author = banJid(msg.key.participant || (msg.key.fromMe ? ownId : ''));
+  if (tagged.length > 1) return { text: 'Marque apenas uma pessoa por votação.' };
+  const target = tagged[0] || quoted;
+  if (!target || !author || (tagged.length === 0 && args.length)) {
+    return { text: 'Use /ban @pessoa ou responda à mensagem da pessoa com /ban.' };
+  }
+  const mention = '@' + target.split('@')[0];
+  const now = Date.now();
+  for (const [key, vote] of banVotes) {
+    if (vote.expires <= now) banVotes.delete(key);
+  }
+  const key = jid + ':' + target;
+  let vote = banVotes.get(key);
+  if (!vote) {
+    vote = { voters: new Set(), expires: now + BAN_TTL };
+    banVotes.set(key, vote);
+  }
+  if (vote.voters.has(author)) {
+    return { text: `Você já votou! ${vote.voters.size}/3 — ${mention}`, mentions: [target] };
+  }
+  vote.voters.add(author);
+  const count = vote.voters.size;
+  if (count >= 3) {
+    banVotes.delete(key);
+    return { text: `3/3\n\n*TA BANIDO ${mention}*`, mentions: [target] };
+  }
+  return { text: `${count}/3 — ${mention}\nFaltam ${3-count} voto${count===2?'':'s'}!`, mentions: [target] };
+}
+
 function helpReply() {
   return [
-    '🐆 *FURIA BOT v3.1.2*', '',
+    '🐆 *FURIA BOT v3.1.3*', '',
     '*AO VIVO*',
     '/placar — último placar',
     '/furia — informações completas do jogo',
@@ -604,7 +644,8 @@ function helpReply() {
     '/proximo — próximos jogos',
     '/resultado — último resultado e histórico',
     '/socorro — apoio emocional com menção',
-    '/pantera — figurinha da FURIA', '',
+    '/pantera — figurinha da FURIA',
+    '/ban @pessoa — votação de brincadeira', '',
     '/admin — controles do responsável',
     '/ajuda — este menu'
   ].join('\n');
@@ -721,13 +762,18 @@ async function receberComandos(evento) {
     const [rawCmd, ...args] = normalize(text).split(/\s+/);
     const aliases = {'/calma':'/socorro','/desespero':'/socorro','/confianca':'/socorro','/kd':'/adr','/stats':'/adr','/agenda':'/proximo','/historico':'/resultado','/resumo':'/furia','/campeonato':'/furia','/comandos':'/ajuda','/logo':'/pantera'};
     const cmd = Object.hasOwn(aliases, rawCmd) ? aliases[rawCmd] : rawCmd;
-    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/round','/narracao','/mapas','/vetos','/auto','/partida','/grid','/lineup','/live','/mvp','/admin','/pantera'].includes(cmd)) continue;
+    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/round','/narracao','/mapas','/vetos','/auto','/partida','/grid','/lineup','/live','/mvp','/admin','/pantera','/ban'].includes(cmd)) continue;
     const key = jid + ':' + msg.key.id;
     if (msg.key.id && handled.has(key)) continue;
     if (msg.key.id) { handled.add(key); if (handled.size > 1000) handled.delete(handled.values().next().value); }
     let resposta = '', mentions = [];
     try {
       switch (cmd) {
+        case '/ban': {
+          const vote = banReply(msg, conteudo, jid, args, sock.user?.id);
+          resposta = vote.text; mentions = vote.mentions || [];
+          break;
+        }
         case '/pantera': {
           try {
             if (connected && jid === groupId) {
@@ -763,7 +809,7 @@ async function receberComandos(evento) {
           if (!msg.key.fromMe) { resposta = '🔒 Comando exclusivo do responsável pelo bot.'; break; }
           setMonitoring(cmd === '/iniciar');
           resposta = monitoring ? '🟢 Monitoramento da FURIA ativado!' : '🔴 Monitoramento da FURIA pausado!'; break;
-        case '/status': resposta = `🐆 *FURIA BOT v3.1.2*\nWhatsApp conectado\n${status}\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}\nModo automático: ${autoMode ? 'on' : 'off'}\nCSTV: ${cstvCache?.matchId===match.id ? 'última captura '+cstvCache.data.map+' há '+Math.floor((Date.now()-cstvCache.data.at)/1000)+'s' : 'aguardando consulta /adr'}\nGRID: ${process.env.GRID_API_KEY ? 'chave configurada; acesso não confirmado' : 'sem chave'}`; break;
+        case '/status': resposta = `🐆 *FURIA BOT v3.1.3*\nWhatsApp conectado\n${status}\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}\nModo automático: ${autoMode ? 'on' : 'off'}\nCSTV: ${cstvCache?.matchId===match.id ? 'última captura '+cstvCache.data.map+' há '+Math.floor((Date.now()-cstvCache.data.at)/1000)+'s' : 'aguardando consulta /adr'}\nGRID: ${process.env.GRID_API_KEY ? 'chave configurada; acesso não confirmado' : 'sem chave'}`; break;
         case '/auto': case '/partida': case '/grid': {
           if (!msg.key.fromMe) { resposta = '🔒 Comando exclusivo do responsável pelo bot.'; break; }
           if (cmd === '/auto') {
