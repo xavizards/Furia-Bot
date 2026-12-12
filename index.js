@@ -646,5 +646,56 @@ app.get('/testar-fontes', async (req, res) => {
 });
 
 
+app.get('/testar-draft5', async (req, res) => {
+  const paginas = {
+    atual: 'https://draft5.gg/partida/47830',
+    anterior: 'https://draft5.gg/partida/47835'
+  };
+
+  const resultado = {};
+
+  for (const [nome, url] of Object.entries(paginas)) {
+    try {
+      const resposta = await fetch(url, {
+        signal: AbortSignal.timeout(15000)
+      });
+
+      const html = await resposta.text();
+
+      const texto = html
+        .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+        .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/&nbsp;/g, ' ')
+        .replace(/\s+/g, ' ');
+
+      const mapas = [...texto.matchAll(
+        /\b(?:de_)?(?:ancient|anubis|cache|dust2|inferno|mirage|nuke|overpass|train|vertigo)\b/gi
+      )].slice(0, 25).map(m =>
+        texto.slice(
+          Math.max(0, m.index - 30),
+          m.index + 120
+        )
+      );
+
+      resultado[nome] = {
+        status: resposta.status,
+        url: resposta.url,
+        placares: texto.match(/\b\d{1,2}\s*x\s*\d{1,2}\b/gi) || [],
+        mapas,
+        aoVivo: /ao vivo/i.test(texto),
+        trecho: texto.slice(0, 3500)
+      };
+
+    } catch {
+      resultado[nome] = {
+        erro: 'Nao foi possivel consultar a partida'
+      };
+    }
+  }
+
+  res.json(resultado);
+});
+
 
 
