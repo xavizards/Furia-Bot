@@ -5,8 +5,9 @@ import pino from 'pino';
 import path from 'node:path';
 import fs from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
+import { Worker } from 'node:worker_threads';
 
-// FURIA BOT v3.0 — DRAFT5, sem Cito API
+// FURIA BOT v3.1.1 — DRAFT5, sem Cito API
 const app = express();
 const PORT = process.env.PORT || 3000;
 const PASSWORD = process.env.ADMIN_PASSWORD;
@@ -356,7 +357,8 @@ async function matchDetailsReply(command) {
   const { details, stale } = await getMatchDetails();
   const parts = command === '/mapas' ? [formatMaps(details)] : command === '/vetos' ? [formatVetos(details)] : [
     `🐆 *FURIA BOT*\n${match.event}\nFURIA x ${match.opponent}`,
-    scoreReply(), formatMatchInfo(details), formatMaps(details), formatVetos(details)
+    roundReply(), formatMatchInfo(details), formatMaps(details), formatVetos(details),
+    '*ESCALAÇÕES*\nFURIA: ' + (match.furiaPlayers.join(', ') || 'Não confirmada') + '\n' + match.opponent + ': ' + (match.enemyPlayers.join(', ') || 'Não confirmada')
   ];
   if (stale) parts.push('Informações da página indisponíveis ou da última consulta bem-sucedida.');
   parts.push(matchUrl);
@@ -561,11 +563,61 @@ async function roundAlerts({furia,enemy,f,e,map,index,client}) {
   }
 }
 async function lineupReply() {
-  if(!match.id) return 'Nenhuma partida selecionada. Use /agenda.';
+  if(!match.id) return 'Nenhuma partida selecionada. Use /proximo.';
   return ['*ESCALAÇÕES*','FURIA',match.furiaPlayers.join('\n')||'Não confirmada',match.opponent,match.enemyPlayers.join('\n')||'Não confirmada',matchUrl].join('\n');
 }
-function moodReply(cmd) {return cmd==='/desespero'?'Medidor de desespero: torcer para a FURIA exige preparo emocional.':'Confiança na pantera: seguimos acreditando!';}
-function helpReply() {return ['🐆 *FURIA BOT v3.0*','/placar — último placar','/furia — detalhes, mapas e vetos','/mapas | /vetos | /round | /resumo','/adr ou /kd — estatísticas','/adr furia | /adr fallen | /stats fallen','/mvp — líder em eliminações (não MVP oficial)','/lineup | /live | /campeonato','/agenda | /proximo | /resultado | /historico','/socorro | /calma | /desespero | /confianca','/status | /ajuda','*Responsável pelo bot:*','/iniciar | /parar | /auto on | /auto off','/partida ID ou LINK — seleção manual','/grid ID ou /grid auto — vínculo de estatísticas','/narracao on | /narracao off'].join('\n');}
+// Um único comando de torcida, com a frase original e complementos variados.
+const torcidaFrases = [
+  '',
+  'Respira, torcedor. Um round de cada vez.',
+  'A fé na pantera é maior que o desespero.',
+  'O professor ainda tem aula para dar.',
+  'O coração do torcedor merece um pause técnico.',
+  'Confia no plano e não olha o placar por cinco segundos.',
+  'Ser FURIOSO é um exercício de paciência.',
+  'Acreditar até o GG faz parte do contrato.'
+];
+let ultimaFraseTorcida = -1;
+function socorroReply(nome) {
+  const choices = torcidaFrases.map((_,i)=>i).filter(i=>i!==ultimaFraseTorcida);
+  const index = choices[Math.floor(Math.random()*choices.length)];
+  ultimaFraseTorcida = index;
+  return `Calma ${nome}, o fallen não vai aposentar esse ano` +
+    (torcidaFrases[index] ? '\n' + torcidaFrases[index] : '');
+}
+function helpReply() {
+  return [
+    '🐆 *FURIA BOT v3.1.1*', '',
+    '*AO VIVO*',
+    '/placar — último placar',
+    '/furia — informações completas do jogo',
+    '/round — último comentário ou aviso',
+    '/mapas — mapas e placares',
+    '/vetos — vetos e escolhas',
+    '/adr — estatísticas dos jogadores',
+    '   Ex.: /adr fallen ou /adr furia',
+    '/live — onde assistir', '',
+    '*FURIA*',
+    '/proximo — próximos jogos',
+    '/resultado — último resultado e histórico',
+    '/socorro — apoio emocional com menção', '',
+    '/admin — controles do responsável',
+    '/ajuda — este menu'
+  ].join('\n');
+}
+function adminReply() {
+  return [
+    '⚙️ *CONTROLES DO BOT*', '',
+    '/status — estado das conexões',
+    '/iniciar — iniciar monitoramento',
+    '/parar — pausar monitoramento',
+    '/auto on/off — descoberta de jogos',
+    '/narracao on/off — comentários dos rounds',
+    '/partida ID ou LINK — seleção manual',
+    '/grid ID ou auto — vínculo de estatísticas', '',
+    'Os comandos de alteração são exclusivos do responsável.'
+  ].join('\n');
+}
 // GRID: consulta oficial, somente com credencial autorizada. Sem chave, mantém DRAFT5.
 async function gridQuery(endpoint,query,variables={}) {
   const response=await fetch('https://api-op.grid.gg/'+endpoint+'/graphql',{method:'POST',headers:{'content-type':'application/json','x-api-key':GRID_KEY},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(10000)});
@@ -615,8 +667,33 @@ async function getGridStats() {
   })();
   gridPending={matchId:m.id,promise:job};try{return await job;}finally{if(gridPending?.promise===job)gridPending=null;}
 }
+// CSTV: captura sob demanda em worker separado, sem travar a narração.
+const CSTV_URLS = ['https://cstv.fragnet.net/a/','https://cstv.fragnet.net/b/'];
+let cstvCache=null, cstvPending=null, cstvAttempt=null;
+async function getCstvStats() {
+  if (!match.id || seriesEnded || !match.startsAt || Math.abs(Date.now()-match.startsAt)>8*3600000 || match.furiaPlayers.length!==5 || match.enemyPlayers.length!==5) return null;
+  const m={...match}, currentMap=snapshot?.map || '';
+  if(cstvCache?.matchId===m.id && Date.now()-cstvCache.data.at<20000 && (!currentMap || cstvCache.expectedMap===currentMap)) return cstvCache.data;
+  if(cstvPending) return cstvPending.matchId===m.id?cstvPending.promise:null;
+  if(cstvAttempt?.matchId===m.id && Date.now()-cstvAttempt.at<20000) return null;
+  cstvAttempt={matchId:m.id,at:Date.now()};
+  const job=new Promise(resolve=>{
+    let worker, timer, done=false;
+    const finish=data=>{if(done)return;done=true;clearTimeout(timer);if(worker)worker.terminate().catch(()=>{});resolve(data);};
+    try {
+      worker=new Worker(new URL('./cstv-worker.js',import.meta.url),{workerData:{urls:CSTV_URLS,match:m,currentMap},resourceLimits:{maxOldGenerationSizeMb:192}});
+      worker.once('message',finish);worker.once('error',()=>finish(null));worker.once('exit',()=>finish(null));
+      timer=setTimeout(()=>finish(null),20000);
+    } catch {finish(null);}
+  });
+  cstvPending={matchId:m.id,promise:job};
+  try {const data=await job;if(match.id!==m.id||!data)return null;cstvCache={matchId:m.id,expectedMap:currentMap,data};return data;}
+  finally{if(cstvPending?.promise===job)cstvPending=null;}
+}
 async function kdReply(filter='',top=false) {
-  const mId=match.id, stats=await getGridStats();
+  const mId=match.id;
+  let stats=await getCstvStats();
+  if(!stats && match.id===mId) stats=await getGridStats();
   if(match.id!==mId)return 'Partida alterada. Consulte novamente.';
   if(!stats) {
     if(top)return 'Ainda não há estatísticas confiáveis para indicar o líder em eliminações.\n'+scoreReply(true);
@@ -624,10 +701,10 @@ async function kdReply(filter='',top=false) {
   }
   const f=normalize(filter), rows=stats.rows.filter(p=>!f||normalize(p.team)===f||normalize(p.name)===f);
   if(!rows.length)return 'Jogador não encontrado na tabela disponível.';
-  if(top){const p=[...rows].sort((a,b)=>b.kills-a.kills||a.deaths-b.deaths)[0];return `🔥 Líder em eliminações (mapa ${stats.mapNumber}): ${p.name} ${p.kills}/${p.deaths}\nNão representa MVP oficial.`;}
-  const lines=['📊 *K/D — ESTATÍSTICAS*',`Mapa ${stats.mapNumber} (última atualização disponível)`];
+  if(top){const p=[...rows].sort((a,b)=>b.kills-a.kills||a.deaths-b.deaths)[0];return `🔥 Líder em eliminações (${stats.map || 'mapa '+stats.mapNumber}): ${p.name} ${p.kills}/${p.deaths}\nNão representa MVP oficial.${stats.cstv?'\nCSTV com atraso da transmissão.':''}`;}
+  const lines=['📊 *K/D — ESTATÍSTICAS*',`${stats.map || 'Mapa '+stats.mapNumber} (última atualização disponível)`];
   for(const team of ['FURIA',match.opponent]) {const group=rows.filter(p=>normalize(p.team)===normalize(team));if(!group.length)continue;lines.push('',`*${team}*`,...group.map(p=>`${p.name} ${p.kills}/${p.deaths}${p.adr!==null?' | ADR aprox. '+p.adr.toFixed(1):''}`));}
-  lines.push('','K/D = eliminações/mortes. ADR aproximado quando há dano e rounds disponíveis.',scoreReply(true));return lines.join('\n');
+  lines.push('',stats.cstv?'K/D da transmissão CSTV, sujeita ao atraso oficial. ADR indisponível.':'K/D = eliminações/mortes. ADR aproximado quando há dano e rounds disponíveis.',scoreReply(true));return lines.join('\n');
 }
 
 async function receberComandos(evento) {
@@ -637,8 +714,10 @@ async function receberComandos(evento) {
     if (!jid || jid !== groupId || !connected) continue;
     const conteudo = msg.message?.ephemeralMessage?.message || msg.message;
     const text = (conteudo?.conversation || conteudo?.extendedTextMessage?.text || '').trim();
-    const [cmd, ...args] = normalize(text).split(/\s+/);
-    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/kd','/round','/narracao','/mapas','/vetos','/auto','/partida','/grid','/agenda','/lineup','/live','/resumo','/campeonato','/historico','/mvp','/comandos','/calma','/desespero','/confianca','/stats'].includes(cmd)) continue;
+    const [rawCmd, ...args] = normalize(text).split(/\s+/);
+    const aliases = {'/calma':'/socorro','/desespero':'/socorro','/confianca':'/socorro','/kd':'/adr','/stats':'/adr','/agenda':'/proximo','/historico':'/resultado','/resumo':'/furia','/campeonato':'/furia','/comandos':'/ajuda'};
+    const cmd = Object.hasOwn(aliases, rawCmd) ? aliases[rawCmd] : rawCmd;
+    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/round','/narracao','/mapas','/vetos','/auto','/partida','/grid','/lineup','/live','/mvp','/admin'].includes(cmd)) continue;
     const key = jid + ':' + msg.key.id;
     if (msg.key.id && handled.has(key)) continue;
     if (msg.key.id) { handled.add(key); if (handled.size > 1000) handled.delete(handled.values().next().value); }
@@ -647,11 +726,11 @@ async function receberComandos(evento) {
       switch (cmd) {
         case '/socorro': {
           const autor = msg.key.participant || (msg.key.fromMe ? sock.user?.id : '');
-          if (autor) { const id = autor.replace(/:\d+@/, '@'); mentions = [id]; resposta = `Calma @${id.split('@')[0]}, o fallen não vai aposentar esse ano`; }
-          else resposta = `Calma ${msg.pushName || 'torcedor'}, o fallen não vai aposentar esse ano`;
+          if (autor) { const id = autor.replace(/:\d+@/, '@'); mentions = [id]; resposta = socorroReply('@' + id.split('@')[0]); }
+          else resposta = socorroReply(msg.pushName || 'torcedor');
           break;
         }
-        case '/adr': case '/kd': case '/stats': resposta = await kdReply(args.join(' ')); break;
+        case '/adr': resposta = args.join(' ') === 'top' ? await kdReply('', true) : await kdReply(args.join(' ')); break;
         case '/placar': resposta = scoreReply(); break;
         case '/round': resposta = roundReply(); break;
         case '/narracao': {
@@ -662,15 +741,14 @@ async function receberComandos(evento) {
           resposta = 'Narração ' + (narration ? 'ativada.' : 'desativada.'); break;
         }
         case '/furia': case '/mapas': case '/vetos': resposta = await matchDetailsReply(cmd); break;
-        case '/proximo': case '/agenda': resposta = await agendaReply(cmd === '/proximo'); break;
+        case '/proximo': resposta = await agendaReply(false); break;
         case '/resultado': resposta = await recentReply(); break;
-        case '/historico': resposta = '🏆 Histórico da FURIA:\n' + teamUrl + '/resultados'; break;
         case '/iniciar':
         case '/parar':
           if (!msg.key.fromMe) { resposta = '🔒 Comando exclusivo do responsável pelo bot.'; break; }
           setMonitoring(cmd === '/iniciar');
           resposta = monitoring ? '🟢 Monitoramento da FURIA ativado!' : '🔴 Monitoramento da FURIA pausado!'; break;
-        case '/status': resposta = `🐆 *FURIA BOT v3.0*\nWhatsApp conectado\n${status}\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}\nModo automático: ${autoMode ? 'on' : 'off'}\nGRID: ${process.env.GRID_API_KEY ? 'chave configurada; acesso não confirmado' : 'sem chave'}`; break;
+        case '/status': resposta = `🐆 *FURIA BOT v3.1.1*\nWhatsApp conectado\n${status}\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}\nModo automático: ${autoMode ? 'on' : 'off'}\nCSTV: ${cstvCache?.matchId===match.id ? 'última captura '+cstvCache.data.map+' há '+Math.floor((Date.now()-cstvCache.data.at)/1000)+'s' : 'aguardando consulta /adr'}\nGRID: ${process.env.GRID_API_KEY ? 'chave configurada; acesso não confirmado' : 'sem chave'}`; break;
         case '/auto': case '/partida': case '/grid': {
           if (!msg.key.fromMe) { resposta = '🔒 Comando exclusivo do responsável pelo bot.'; break; }
           if (cmd === '/auto') {
@@ -697,12 +775,9 @@ async function receberComandos(evento) {
         }
         case '/lineup': resposta = await lineupReply(); break;
         case '/live': resposta = '📺 Transmissões disponíveis na página da partida:\n' + matchUrl; break;
-        case '/campeonato': resposta = match.event + '\n' + matchUrl; break;
-        case '/resumo': resposta = roundReply() + '\n\n' + formatMaps((await getMatchDetails()).details); break;
         case '/mvp': resposta = await kdReply('', true); break;
-        case '/calma': resposta = 'Respira, torcedor. Um round de cada vez.'; break;
-        case '/desespero': case '/confianca': resposta = moodReply(cmd); break;
-        case '/ajuda': case '/comandos': resposta = helpReply(); break;
+        case '/admin': resposta = msg.key.fromMe ? adminReply() : '🔒 Comando exclusivo do responsável pelo bot.'; break;
+        case '/ajuda': resposta = helpReply(); break;
       }
     } catch { resposta = '⚠️ Não foi possível consultar o DRAFT5 agora.\n' + (['/adr','/kd','/placar','/furia','/round'].includes(cmd) ? scoreReply(true) : matchUrl); }
     if (resposta && connected && jid === groupId) {
