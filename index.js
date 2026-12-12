@@ -612,3 +612,39 @@ async function receberComandos(evento) {
 // ===== FIM DOS COMANDOS =====
 
 
+app.get('/testar-fontes', async (req, res) => {
+  const fontes = {
+    DRAFT5: 'https://draft5.gg/',
+    BO3: 'https://api.bo3.gg/api/v1/matches?scope=widget-matches&page%5Boffset%5D=0&page%5Blimit%5D=10&filter%5Bmatches.status%5D%5Bin%5D=current&filter%5Bmatches.discipline_id%5D%5Beq%5D=1&with=teams,tournament,games'
+  };
+
+  const resultados = {};
+
+  for (const [nome, url] of Object.entries(fontes)) {
+    try {
+      const resposta = await fetch(url, {
+        signal: AbortSignal.timeout(10000)
+      });
+
+      const dados = await resposta.text();
+
+      resultados[nome] = {
+        status: resposta.status,
+        acessivel: resposta.ok,
+        tipo: resposta.headers.get('content-type'),
+        amostra: dados.slice(0, 1500)
+      };
+    } catch (erro) {
+      resultados[nome] = {
+        acessivel: false,
+        erro: erro.message
+      };
+    }
+  }
+
+  res.json(resultados);
+});
+
+
+
+
