@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 
-// FURIA BOT v2.6 — DRAFT5, sem Cito API
+// FURIA BOT v3.0 — DRAFT5, sem Cito API
 const app = express();
 const PORT = process.env.PORT || 3000;
 const PASSWORD = process.env.ADMIN_PASSWORD;
@@ -14,22 +14,25 @@ const DATA = process.env.RAILWAY_VOLUME_MOUNT_PATH || './data';
 const stateFile = path.join(DATA, 'furia-bot.json');
 const teamUrl = 'https://draft5.gg/equipe/330-FURIA';
 
-// Partida atual. Para outro jogo, atualize este bloco inteiro.
-const match = {
-  id: 47830,
-  event: 'PGL MAJOOOR',
-  opponent: 'THE ONE',
-  furiaIsTeamA: true,
-  maps: ['CACHE', 'DUST2', 'MIRAGE'],
-  furiaPlayers: ['FalleN', 'KSCERATO', 'yuurih', 'YEKINDAR', 'molodoy'],
-  enemyPlayers: ['BELCHONOKK', 'ArtFr0st', 'fame', 'Ax1Le', 'nafany']
-};
-const matchUrl = 'https://draft5.gg/partida/' + match.id;
+// A partida é selecionada pelo calendário ou pelo comando /partida.
 let saved = {};
 try { saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
-const sameMatch = saved.matchId === match.id;
+const emptyMatch = () => ({ id: 0, event: 'CS2', opponent: 'A DEFINIR', furiaIsTeamA: true, maps: [], furiaPlayers: [], enemyPlayers: [], bestOf: 0, startsAt: 0 });
+let match = emptyMatch();
+if (saved.match && Number.isSafeInteger(saved.match.id) && saved.match.id > 0) match = { ...emptyMatch(), ...saved.match };
+else if (saved.matchId === 47830) match = { ...emptyMatch(), id:47830, event:'PGL MAJOOOR', opponent:'THE ONE', maps:['CACHE','DUST2','MIRAGE'], bestOf:3, startsAt:Date.parse('2026-12-12T09:00:00-03:00'), furiaPlayers:['FalleN','KSCERATO','yuurih','YEKINDAR','molodoy'], enemyPlayers:['BELCHONOKK','ArtFr0st','fame','Ax1Le','nafany'] };
+let matchUrl = match.id ? 'https://draft5.gg/partida/' + match.id : teamUrl;
+const sameMatch = match.id > 0 && saved.matchId === match.id;
+let matchConfirmed = false;
+let autoMode = saved.autoMode !== false;
+let seriesEnded = sameMatch && saved.seriesEnded === true;
+let manualMatch = sameMatch && saved.manualMatch === true;
+let gridBinding = sameMatch ? String(saved.gridBinding || '') : '';
+let upcoming = [];
+let discoveryBusy = false, lastDiscovery = 0, discoveryRetryAt = 0;
+const alerts = new Set(Array.isArray(saved.alerts) ? saved.alerts.slice(-200) : []);
 let groupId = typeof saved.groupId === 'string' && saved.groupId.endsWith('@g.us') ? saved.groupId : '';
-let sock, qrCode = '', connected = false, monitoring = false, groups = [];
+let sock, qrCode = '', connected = false, monitoring = saved.monitoring === true, groups = [];
 let status = 'Aguardando conexão...';
 let lastMessage = sameMatch ? withoutSource(saved.lastMessage) : '';
 let snapshot = sameMatch ? saved.snapshot || null : null;
@@ -51,7 +54,7 @@ function persist() {
   try {
     fs.mkdirSync(DATA, { recursive: true });
     fs.writeFileSync(stateFile + '.tmp', JSON.stringify({
-      groupId, matchId: match.id, snapshot,
+      groupId, matchId: match.id, match, snapshot, monitoring, autoMode, seriesEnded, manualMatch, gridBinding, alerts: [...alerts].slice(-200),
       scores: Object.fromEntries(scores), sentKey, lastMessage,
       lastRound, lastNotice, narration, noticeKeys: [...noticeKeys].slice(-200)
     }), { mode: 0o600 });
@@ -66,23 +69,8 @@ function ageText(s) {
   const n = age(s);
   return n < 60 ? n + 's' : Math.floor(n / 60) + 'min ' + n % 60 + 's';
 }
-// O print enviado pelo responsável registra 7 x 2 às 09:33 nesta partida.
-// É somente uma referência de emergência, nunca uma notificação ao vivo.
-const observedFallback = {
-  text: `${match.event} | ⁰FURIA 7 x 2 ${match.opponent}⁰ | CACHE`,
-  stamp: Date.parse('2026-12-12T09:33:00-03:00') / 1000,
-  index: 0, furia: 7, enemy: 2
-};
-function fallbackNeeded() {
-  if (match.id !== 47830) return false;
-  return !snapshot || (snapshot.index === 0 && (
-    (snapshot.stamp && snapshot.stamp < observedFallback.stamp) ||
-    (scores.get('CACHE') && (scores.get('CACHE').furia < 7 || scores.get('CACHE').enemy < 2))
-  ));
-}
-function lastKnownText() {
-  return fallbackNeeded() ? observedFallback.text : (snapshot?.text || 'Nenhum placar recebido nesta partida.');
-}
+// Não usa placares fictícios nem referências antigas de prints.
+function lastKnownText() { return snapshot?.text || 'Nenhum placar recebido nesta partida.'; }
 function currentNotice() {
   return lastNotice && (!snapshot || (lastNotice.stamp && snapshot.stamp
     ? lastNotice.stamp >= snapshot.stamp : lastNotice.receivedAt >= snapshot.receivedAt))
@@ -90,20 +78,17 @@ function currentNotice() {
 }
 function scoreReply(forceUntil = false) {
   const notice = currentNotice();
-  if (fallbackNeeded()) {
-    return 'Até então: ' + lastKnownText() + '\nÚltimo placar observado no print das 09:33. Aguardando confirmação do DRAFT5.' +
-      (notice ? '\nÚltimo aviso recebido: ' + notice.type : '');
-  }
   if (!snapshot) return 'Até então: nenhum placar recebido nesta partida.\n' + matchUrl;
-  const stale = forceUntil || !monitoring || !wsReady || age(snapshot) > 180 || !!notice;
+  const stale = forceUntil || snapshot.fromPage || seriesEnded || !monitoring || !wsReady || age(snapshot) > 180 || !!notice;
   return (stale ? 'Até então: ' : '') + snapshot.text +
-    (stale ? '\nÚltimo placar recebido há ' + ageText(snapshot) + '. Aguardando nova atualização.' : '') +
+    (stale ? '\nÚltimo placar registrado há ' + ageText(snapshot) + (seriesEnded ? '. Série encerrada.' : '. Aguardando nova atualização.') : '') +
     (notice ? '\nÚltimo aviso recebido: ' + notice.type : '');
 }
 function setMonitoring(on) {
   monitoring = on;
-  if (on) { retryAt = 0; connectDraft5(); }
+  if (on) { retryAt = 0; if (autoMode && !manualMatch) discover(true).catch(() => {}); else connectDraft5(); }
   else { closeDraft5(); status = 'Monitoramento pausado'; }
+  persist();
 }
 function closeDraft5() {
   const old = ws; ws = null; wsReady = false;
@@ -147,7 +132,7 @@ async function processFeed(data, client) {
   const type = classifyNotice(data);
   if (!type) return processRound(data, client);
   const stamp = Number(data.eventDate) || 0;
-  if (match.id === 47830 && stamp && stamp < observedFallback.stamp) return;
+  if (stamp && match.startsAt && stamp < match.startsAt/1000-1800) return;
   if (stamp && snapshot?.stamp && stamp < snapshot.stamp) return;
   if (stamp && lastNotice?.stamp && stamp < lastNotice.stamp) return;
   const description = cleanFeed(data.description);
@@ -160,6 +145,7 @@ async function processFeed(data, client) {
   lastNotice = { type, text, stamp, receivedAt: Date.now() };
   persist();
   if (!monitoring || !connected || !target || ws !== client) return;
+  if (stamp && Date.now()/1000-stamp > 300) return;
   await sock.sendMessage(target, { text });
   noticeKeys.add(key);
   if (noticeKeys.size > 200) noticeKeys.delete(noticeKeys.values().next().value);
@@ -180,13 +166,16 @@ async function processRound(data, client) {
   const a = Number(data.scoreA), b = Number(data.scoreB);
   if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return;
   const map = String(data.map.name).replace(/^de_/, '').toUpperCase();
+  if (!match.maps.includes(map)) {
+    // Ordem provisória somente quando não há vetos publicados.
+    if (lastDetails?.details?.maps?.length) return;
+    match.maps.push(map);
+  }
   const index = match.maps.indexOf(map);
-  if (index < 0) return;
   const stamp = Number(data.eventDate) || 0;
+  if (stamp && match.startsAt && stamp < match.startsAt/1000-1800) return;
   if (snapshot && (index < snapshot.index || (stamp && snapshot.stamp && stamp < snapshot.stamp))) return;
   const furia = match.furiaIsTeamA ? a : b, enemy = match.furiaIsTeamA ? b : a;
-  // Não envie como novo um evento anterior ao placar já observado.
-  if (match.id === 47830 && index === 0 && (furia < 7 || enemy < 2)) return;
   const prev = scores.get(map);
   if (prev && (furia < prev.furia || enemy < prev.enemy)) return;
   scores.set(map, { furia, enemy });
@@ -198,7 +187,7 @@ async function processRound(data, client) {
   }
   const text = `${match.event} | ${known ? sup(f) : '?'}FURIA ${furia} x ${enemy} ${match.opponent}${known ? sup(e) : '?'} | ${map}`;
   const newScore = snapshot?.text !== text;
-  if (newScore || !snapshot) {
+  if (newScore || !snapshot || snapshot.fromPage) {
     lastRound = { description: cleanFeed(data.description), stamp, receivedAt: Date.now() };
     snapshot = { text, map, index, stamp, receivedAt: Date.now() };
     persist();
@@ -206,15 +195,14 @@ async function processRound(data, client) {
   status = 'DRAFT5 conectado | ' + map;
   const target = groupId, key = target + ':' + match.id + ':' + text;
   if (!monitoring || !connected || !target || ws !== client || key === sentKey) return;
+  if (stamp && Date.now()/1000-stamp > 300) return; // Replay antigo: guarda placar, não dispara spam.
   const outgoing = narration && lastRound?.description ? text + '\n\n' + lastRound.description : text;
   await sock.sendMessage(target, { text: outgoing });
   sentKey = key; lastMessage = outgoing; persist();
-  if (known && finalMap({ furia, enemy }) && (f + Number(furia > enemy) >= 2 || e + Number(enemy > furia) >= 2)) {
-    setMonitoring(false); status = 'Série encerrada pelo placar recebido. Monitoramento pausado.';
-  }
+  if (newScore && known && ws===client) await roundAlerts({ furia, enemy, f, e, map, index, client });
 }
 function connectDraft5() {
-  if (!monitoring || !connected || !groupId || ws || Date.now() < retryAt) return;
+  if (!monitoring || !connected || !groupId || !match.id || seriesEnded || ws || Date.now() < retryAt || (autoMode && !manualMatch && !matchConfirmed)) return;
   status = 'Conectando ao DRAFT5...';
   const client = new WebSocket(`wss://api.draft5.gg/socket.io/?id=${match.id}&EIO=4&transport=websocket`);
   ws = client; wsReady = false; watchSocket(client, 30000);
@@ -259,7 +247,8 @@ function htmlText(html) {
       return Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : ' ';
     }).replace(/\s+/g, ' ').trim();
 }
-async function readPage(url, ttl = 30000) {
+async function readPage(url, ttl = 30000, raw = false) {
+  if (raw) return readRaw(url, ttl);
   const cached = pageCache.get(url);
   if (cached && Date.now() - cached.at < ttl) return cached.text;
   if (pending.has(url)) return pending.get(url);
@@ -329,15 +318,12 @@ async function getMatchDetails() {
 function formatMaps(details) {
   const order = details.maps.length ? details.maps.map(m => m.name) : match.maps;
   const lines = ['🗺️ *MAPAS DA PARTIDA*'];
-  if (!details.maps.length) lines.push('Ordem cadastrada no bot; aguardando confirmação na página.');
+  if (!details.maps.length) lines.push(order.length ? 'Ordem observada; aguardando confirmação na página.' : 'Mapas ainda não confirmados.');
   for (const [i, name] of order.entries()) {
     const page = details.maps.find(m => m.name === name);
     const pick = details.vetos.find(v => v.name === name && v.action === 'escolheu');
     const decider = details.vetos.some(v => v.name === name && v.action === 'restou');
     let score = scores.get(name), source = 'último round recebido';
-    if (!score && name === 'CACHE' && fallbackNeeded() && match.id === 47830) {
-      score = { furia: observedFallback.furia, enemy: observedFallback.enemy }; source = 'referência do print';
-    }
     const pageScore = page && (page.a > 0 || page.b > 0) ? { furia: match.furiaIsTeamA ? page.a : page.b, enemy: match.furiaIsTeamA ? page.b : page.a } : null;
     // Preferir a leitura mais avançada quando os dois lados são compatíveis.
     if (pageScore && (!score || (pageScore.furia >= score.furia && pageScore.enemy >= score.enemy && pageScore.furia + pageScore.enemy > score.furia + score.enemy))) {
@@ -395,18 +381,18 @@ function parseKD(text, names) {
   }
   return out;
 }
-async function kdReply(filter = '') {
+async function draftKDReply(filter = '') {
   const all = [...match.furiaPlayers, ...match.enemyPlayers];
   const f = normalize(filter);
   if (f && f !== 'furia' && f !== normalize(match.opponent) && !all.some(n => normalize(n) === f)) {
-    return 'Jogador não encontrado. Use /adr, /adr furia ou /adr fallen.';
+    return 'Jogador não identificado na escalação disponível. Use /adr sem filtro.';
   }
   let rows;
   try { rows = parseKD(await readPage(matchUrl), all); }
   catch { return '📊 Não foi possível consultar o K/D agora.\n\n' + scoreReply(true); }
-  if (!rows.length) return '📊 O DRAFT5 ainda não publicou o K/D desta partida.\n\n' + scoreReply(true);
+  if (!rows.length) return '📊 Ainda não há K/D publicado para esta partida.\n\n' + scoreReply(true);
   const chosenNames = all.filter(n => !f || f === normalize(n) || (f === 'furia' && match.furiaPlayers.includes(n)) || (f === normalize(match.opponent) && match.enemyPlayers.includes(n)));
-  if (!rows.some(r => chosenNames.includes(r.name))) return '📊 O DRAFT5 ainda não publicou o K/D solicitado.\n\n' + scoreReply(true);
+  if (!rows.some(r => chosenNames.includes(r.name))) return '📊 Ainda não há K/D publicado para esse jogador.\n\n' + scoreReply(true);
   const lines = ['📊 *K/D — ESTATÍSTICAS DA PARTIDA*', match.event, ''];
   for (const [team, roster] of [['FURIA', match.furiaPlayers], [match.opponent, match.enemyPlayers]]) {
     const chosen = roster.filter(n => !f || f === normalize(team) || f === normalize(n));
@@ -418,7 +404,7 @@ async function kdReply(filter = '') {
     }
     lines.push('');
   }
-  lines.push('K/D = eliminações/mortes. Total publicado pelo DRAFT5; pode não estar ao vivo.', scoreReply(true), matchUrl);
+  lines.push('K/D = eliminações/mortes. Total da tabela publicada; pode não estar ao vivo.', scoreReply(true), matchUrl);
   return lines.join('\n');
 }
 async function recentReply() {
@@ -432,6 +418,218 @@ async function recentReply() {
   return '🏆 Confira os resultados da FURIA:\n' + url;
 }
 
+// V3 — descoberta de partidas e integração GRID opcional.
+const rawCache = new Map(), rawPending = new Map();
+let gridCache = null, gridPending = null, gridRetryAt = 0;
+const GRID_KEY = process.env.GRID_API_KEY;
+const months = ['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+async function readRaw(url, ttl = 60000) {
+  const c = rawCache.get(url);
+  if (c && Date.now()-c.at < ttl) return c.html;
+  if (rawPending.has(url)) return rawPending.get(url);
+  const job = (async () => {
+    const r = await fetch(url,{signal:AbortSignal.timeout(12000),headers:{accept:'text/html'}});
+    if (!r.ok) { if ([403,429].includes(r.status)) discoveryRetryAt = Date.now()+600000; throw Error('HTTP '+r.status); }
+    const html = await r.text();
+    rawCache.set(url,{html,at:Date.now()});
+    if(rawCache.size>40) rawCache.delete(rawCache.keys().next().value);
+    return html;
+  })();
+  rawPending.set(url,job);
+  try { return await job; } finally { rawPending.delete(url); }
+}
+function extractId(input) {
+  const t=String(input||'');
+  if (/^\d{1,9}$/.test(t)) return Number(t);
+  try { const u=new URL(t); if(u.hostname!=='draft5.gg') return 0; return Number(u.pathname.match(/^\/partida\/(\d{1,9})(?:-|\/|$)/)?.[1]||0); } catch {return 0;}
+}
+function extractLinks(html) {
+  const out=new Set();
+  for(const m of html.matchAll(/href=["'](?:https:\/\/draft5\.gg)?\/partida\/(\d{1,9})(-[^"'?#]*)?["']/gi)) {
+    // Somente links de confrontos do elenco principal, sem FURIA Academy/feminino.
+    if(!m[2] || /(?:^|-)FURIA(?:-|$)/i.test(m[2])) out.add(Number(m[1]));
+  }
+  return [...out].slice(0,12);
+}
+function parseCandidate(html,id) {
+  const title=htmlText(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]||'');
+  const parts=title.match(/^(.+?)\s+vs\.?\s+(.+?)\s+-\s+(.+?)\s*\|\s*DRAFT5/i);
+  if(!parts) return null;
+  const a=parts[1].trim(), b=parts[2].trim();
+  if(normalize(a)!=='furia' && normalize(b)!=='furia') return null;
+  const text=htmlText(html), opponent=(normalize(a)==='furia'?b:a).toUpperCase();
+  const date=text.match(/(\d{1,2}) de ([a-zç]+) de (\d{4})\s*[•·]\s*(\d{2}:\d{2})\s*[•·]\s*MD\s*(\d+)/i);
+  let startsAt=0;
+  if(date) { const month=months.findIndex(m=>normalize(m)===normalize(date[2])); if(month>=0) startsAt=Date.parse(`${date[3]}-${String(month+1).padStart(2,'0')}-${date[1].padStart(2,'0')}T${date[4]}:00-03:00`)||0; }
+  const event=parts[3].trim();
+  const header=text.match(new RegExp('(?:^|\\s)'+escapeRegex(a)+'\\s+(\\d{1,2})\\s*x\\s*(\\d{1,2})\\s+'+escapeRegex(b)+'(?:\\s|$)','i'));
+  // Se o cabeçalho inverte a ordem do título, não assuma o lado A.
+  const reverse=text.match(new RegExp('(?:^|\\s)'+escapeRegex(b)+'\\s+(\\d{1,2})\\s*x\\s*(\\d{1,2})\\s+'+escapeRegex(a)+'(?:\\s|$)','i'));
+  const first=header?a:reverse?b:null;
+  const bestOf=Number(date?.[5]||text.match(/Formato\s+MD\s*(\d+)/i)?.[1]||0);
+  const maps=[], pageScores={};
+  for(const m of text.matchAll(/\b(de_[a-z0-9_]+)\s+(?:PICK\s+)?(\d{1,2})\s*x\s*(?:PICK\s+)?(\d{1,2})\b/gi)) { const name=mapLabel(m[1]); if(!maps.includes(name)) {maps.push(name); const aScore=Number(m[2]),bScore=Number(m[3]); if(aScore||bScore) pageScores[name]=normalize(first||a)==='furia'?{furia:aScore,enemy:bScore}:{furia:bScore,enemy:aScore};} }
+  const target=Math.floor(bestOf/2)+1, h=header||reverse;
+  const finished=!!(bestOf&&h&&Math.max(Number(h[1]),Number(h[2]))>=target);
+  const live=/Round a Round\s+AO VIVO|\bPARTIDA AO VIVO\b/i.test(text)&&!finished;
+  const line=text.match(/\bLine Up\s+(.+?)(?=\s+(?:Confrontos diretos|Resultados recentes|Contato|Highlights)\b|$)/i)?.[1]?.trim().split(/\s+/)||[];
+  const names=line.length===10&&line.every(n=>/^[\w.\-]+$/u.test(n))?line:[];
+  const m={...emptyMatch(),id,event:/\bPGL\b.*\bMajor\b/i.test(event)?'PGL MAJOOOR':event.toUpperCase(),opponent,furiaIsTeamA:normalize(first||a)==='furia',sideConfirmed:!!first,maps,pageScores,bestOf,startsAt,finished,live,furiaPlayers:names.length?(normalize(first||a)==='furia'?names.slice(0,5):names.slice(5)):[],enemyPlayers:names.length?(normalize(first||a)==='furia'?names.slice(5):names.slice(0,5)):[]};
+  return m;
+}
+async function loadMatch(id) { return parseCandidate(await readRaw('https://draft5.gg/partida/'+id,60000),id); }
+function adoptMatch(m,manual=false) {
+  if(!m?.id || !m.sideConfirmed || m.finished) return false;
+  if(match.id!==m.id) {
+    closeDraft5(); scores.clear(); noticeKeys.clear(); snapshot=null; lastRound=null; lastNotice=null; lastMessage=''; sentKey=''; lastDetails=null; gridCache=null; gridBinding=''; gridRetryAt=0; seriesEnded=false;
+    match={...m}; matchUrl='https://draft5.gg/partida/'+m.id;
+  } else {
+    if(snapshot && match.furiaIsTeamA!==m.furiaIsTeamA) return false;
+    const oldMaps=match.maps; const oldFuria=match.furiaPlayers, oldEnemy=match.enemyPlayers;
+    match={...match,...m,maps:m.maps.length?m.maps:oldMaps,furiaPlayers:m.furiaPlayers.length?m.furiaPlayers:oldFuria,enemyPlayers:m.enemyPlayers.length?m.enemyPlayers:oldEnemy};
+    if(snapshot) snapshot.index=match.maps.indexOf(snapshot.map);
+  }
+  // Recupera mapas anteriores confirmados no HTML, sem fabricar rounds.
+  for(const [name,x] of Object.entries(m.pageScores||{})) {
+    const old=scores.get(name);
+    if(!old || (x.furia>=old.furia&&x.enemy>=old.enemy)) scores.set(name,x);
+  }
+  if(!snapshot && scores.size) {
+    const map=[...match.maps].reverse().find(n=>scores.has(n));
+    if(map) {const x=scores.get(map),index=match.maps.indexOf(map);let f=0,e=0,known=true;for(const n of match.maps.slice(0,index)){const old=scores.get(n);if(!finalMap(old)){known=false;continue;}if(old.furia>old.enemy)f++;else e++;}snapshot={text:`${match.event} | ${known?sup(f):'?'}FURIA ${x.furia} x ${x.enemy} ${match.opponent}${known?sup(e):'?'} | ${map}`,map,index,stamp:0,receivedAt:Date.now(),fromPage:true};}
+  }
+  matchConfirmed=true; manualMatch=manual; retryAt=0; persist(); return true;
+}
+async function sendAlert(key,text,client=null) {
+  const target=groupId, full=target+':'+match.id+':'+key;
+  if(!monitoring||!connected||!target||alerts.has(full)||(client&&client!==ws)) return;
+  try { await sock.sendMessage(target,{text}); alerts.add(full); if(alerts.size>200) alerts.delete(alerts.values().next().value); persist(); } catch {console.warn('Falha ao enviar alerta.');}
+}
+async function discover(force=false) {
+  if(!monitoring||!connected||!groupId||!autoMode||manualMatch||discoveryBusy||Date.now()<discoveryRetryAt||(!force&&Date.now()-lastDiscovery<120000)) return;
+  discoveryBusy=true; lastDiscovery=Date.now();
+  try {
+    const list=await Promise.allSettled([readRaw(teamUrl+'/proximas-partidas',120000),readRaw('https://draft5.gg/proximas-partidas',120000)]);
+    if(!list.some(x=>x.status==='fulfilled')) throw Error('Calendário indisponível');
+    const ids=[...new Set(list.filter(x=>x.status==='fulfilled').flatMap(x=>extractLinks(x.value)))].slice(0,12);
+    const found=[];
+    if(match.id && !seriesEnded && !ids.includes(match.id)) ids.push(match.id);
+    for(const id of ids) { try { const m=await loadMatch(id); if(m) found.push(m); } catch {} }
+    if(!monitoring||!autoMode||manualMatch) return;
+    const now=Date.now();
+    upcoming=found.filter(m=>!m.finished&&m.startsAt>now).sort((a,b)=>a.startsAt-b.startsAt);
+    const live=found.find(m=>m.live&&m.sideConfirmed&&!m.finished&&m.startsAt&&Math.abs(now-m.startsAt)<8*3600000&&!(m.id===match.id&&seriesEnded));
+    const ended=found.find(m=>m.id===match.id&&m.finished);
+    if(ended && !seriesEnded){seriesEnded=true;matchConfirmed=false;closeDraft5();persist();status='Série encerrada. Aguardando próximo jogo.';}
+    if(live) {
+      if(adoptMatch(live)) {
+        connectDraft5();
+        await sendAlert('start',`🐆 FURIA AO VIVO!\n${match.event}\nFURIA x ${match.opponent}\n${matchUrl}`);
+        const d=(await getMatchDetails()).details;
+        if(d.vetos.length) await sendAlert('vetos',formatVetos(d));
+      }
+    } else if(!ws && !matchConfirmed && !seriesEnded) status='Modo automático: aguardando partida da FURIA.';
+    else if(!ws && seriesEnded) status='Série encerrada. Aguardando o próximo jogo.';
+    // Pré-jogo é associado ao ID futuro, não ao jogo que está no socket.
+    for(const next of upcoming.filter(m=>m.startsAt-now<=1800000)) {
+      const key=groupId+':'+next.id+':pre';
+      if(!alerts.has(key)&&monitoring&&connected) { try {await sock.sendMessage(groupId,{text:`🐆 HOJE TEM FURIA!\n${next.event}\nFURIA x ${next.opponent}\n${formatDate(next.startsAt)} (Brasília)\nhttps://draft5.gg/partida/${next.id}`}); alerts.add(key);persist();} catch {} }
+    }
+  } catch { if(!ws) status='Calendário indisponível. Nova tentativa automática.'; }
+  finally { discoveryBusy=false; }
+}
+function formatDate(ms) {return ms?new Date(ms).toLocaleString('pt-BR',{timeZone:'America/Sao_Paulo',dateStyle:'short',timeStyle:'short'}):'Data a confirmar';}
+async function agendaReply(one=false) {
+  let items=upcoming.filter(m=>m.startsAt>Date.now());
+  if(!items.length) { try {const html=await readRaw(teamUrl+'/proximas-partidas',120000); const list=[];for(const id of extractLinks(html).slice(0,6)){try {const m=await loadMatch(id);if(m&&!m.finished&&m.startsAt>Date.now())list.push(m);}catch{}} items=list.sort((a,b)=>a.startsAt-b.startsAt);}catch{} }
+  return ['📅 *PRÓXIMOS JOGOS*',...items.slice(0,one?1:5).map(m=>`${formatDate(m.startsAt)} | FURIA x ${m.opponent}\n${m.event}`),...(!items.length?['Nenhum horário confirmado na consulta.']:[]),teamUrl+'/proximas-partidas'].join('\n\n');
+}
+async function roundAlerts({furia,enemy,f,e,map,index,client}) {
+  if(furia+enemy===12) await sendAlert(map+':half',`INTERVALO | ${map}\nFURIA ${furia} x ${enemy} ${match.opponent}`,client);
+  if(furia===12&&enemy===12) await sendAlert(map+':ot','OVERTIME! '+map,client);
+  const required=match.bestOf?Math.floor(match.bestOf/2)+1:0;
+  const point=furia===12&&enemy<=11 || furia>=15&&(furia-15)%3===0&&furia>enemy;
+  if(point&&!finalMap({furia,enemy})) await sendAlert(map+':point:'+furia,`${required&&f===required-1?'MATCH':'MAP'} POINT!\n${snapshot.text}`,client);
+  if(finalMap({furia,enemy})) {
+    const F=f+Number(furia>enemy), E=e+Number(enemy>furia);
+    await sendAlert(map+':end',`${furia>enemy?'MAPA GARANTIDO!':'MAPA ENCERRADO'}\n${map}: FURIA ${furia} x ${enemy} ${match.opponent}\nSérie: ${F} x ${E}`,client);
+    if(required&&(F>=required||E>=required)&&ws===client) {
+      seriesEnded=true; persist();
+      await sendAlert('end',`${F>E?'🏆 VITÓRIA DA FURIA!':'SÉRIE ENCERRADA'}\nFURIA ${F} x ${E} ${match.opponent}\n${[...scores].map(([name,x])=>`${name}: ${x.furia} x ${x.enemy}`).join('\n')}`,client);
+      closeDraft5(); status='Série encerrada. '+(autoMode?'Aguardando próximo jogo.':'Selecione a próxima partida.');
+    }
+  }
+}
+async function lineupReply() {
+  if(!match.id) return 'Nenhuma partida selecionada. Use /agenda.';
+  return ['*ESCALAÇÕES*','FURIA',match.furiaPlayers.join('\n')||'Não confirmada',match.opponent,match.enemyPlayers.join('\n')||'Não confirmada',matchUrl].join('\n');
+}
+function moodReply(cmd) {return cmd==='/desespero'?'Medidor de desespero: torcer para a FURIA exige preparo emocional.':'Confiança na pantera: seguimos acreditando!';}
+function helpReply() {return ['🐆 *FURIA BOT v3.0*','/placar — último placar','/furia — detalhes, mapas e vetos','/mapas | /vetos | /round | /resumo','/adr ou /kd — estatísticas','/adr furia | /adr fallen | /stats fallen','/mvp — líder em eliminações (não MVP oficial)','/lineup | /live | /campeonato','/agenda | /proximo | /resultado | /historico','/socorro | /calma | /desespero | /confianca','/status | /ajuda','*Responsável pelo bot:*','/iniciar | /parar | /auto on | /auto off','/partida ID ou LINK — seleção manual','/grid ID ou /grid auto — vínculo de estatísticas','/narracao on | /narracao off'].join('\n');}
+// GRID: consulta oficial, somente com credencial autorizada. Sem chave, mantém DRAFT5.
+async function gridQuery(endpoint,query,variables={}) {
+  const response=await fetch('https://api-op.grid.gg/'+endpoint+'/graphql',{method:'POST',headers:{'content-type':'application/json','x-api-key':GRID_KEY},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(10000)});
+  if(!response.ok) throw Error('GRID HTTP '+response.status);
+  const json=await response.json();
+  if(json.errors?.length||!json.data) throw Error('GRID query indisponível');
+  return json.data;
+}
+async function findGridSeries(m) {
+  if(gridBinding) return gridBinding;
+  if(!m.startsAt) return '';
+  const gte=new Date(m.startsAt-3*3600000).toISOString(),lte=new Date(m.startsAt+3*3600000).toISOString();
+  const q=`query { allSeries(filter:{startTimeScheduled:{gte:"${gte}",lte:"${lte}"}},orderBy:StartTimeScheduled){edges{node{id startTimeScheduled teams{baseInfo{id name}} tournament{name}}} pageInfo{hasNextPage}} }`;
+  const d=await gridQuery('central-data',q);
+  const candidates=(d.allSeries?.edges||[]).map(x=>x.node).filter(x=>{const names=x.teams.map(t=>normalize(t.baseInfo.name));return names.length===2&&names.includes('furia')&&names.includes(normalize(m.opponent));});
+  if(d.allSeries?.pageInfo?.hasNextPage||candidates.length!==1) return '';
+  return String(candidates[0].id);
+}
+function gridRows(state,m) {
+  if(!state?.started||!Array.isArray(state.games)) return null;
+  const teams=new Map((state.teams||[]).map(t=>[String(t.id),t.name]));
+  const names=[...teams.values()].map(normalize);
+  if(names.length!==2||!names.includes('furia')||!names.includes(normalize(m.opponent))) return null;
+  // A última entrada representa o mapa mais recente entregue pelo serviço.
+  const game=state.games.at(-1);
+  if(!game?.teams?.length) return null;
+  const rounds=game.teams.every(t=>Number.isInteger(t.score)&&t.score>=0)?game.teams.reduce((sum,t)=>sum+t.score,0):0;
+  const rows=game.teams.flatMap(t=>(t.players||[]).filter(p=>p.name&&Number.isInteger(p.kills)&&Number.isInteger(p.deaths)).map(p=>({team:teams.get(String(t.id)),name:p.name,kills:p.kills,deaths:p.deaths,adr:rounds>0&&typeof p.damageDealt==='number'&&p.damageDealt>=0?p.damageDealt/rounds:null})));
+  return rows.length?{rows,rounds,mapNumber:state.games.length,finished:state.finished}:null;
+}
+async function getGridStats() {
+  if(!GRID_KEY||!match.id||Date.now()<gridRetryAt)return null;
+  const m={...match};
+  if(gridCache?.matchId===m.id&&Date.now()-gridCache.at<30000)return gridCache.data;
+  if(gridPending)return gridPending.matchId===m.id?gridPending.promise:null;
+  const job=(async()=>{
+    try {
+      const id=await findGridSeries(m);if(!id){gridRetryAt=Date.now()+120000;return null;}
+      const query=(extended)=>`query SeriesState{seriesState(id:${JSON.stringify(id)}){id started finished teams{id name} games{teams{id ${extended?'score':''} players{id name kills deaths ${extended?'damageDealt':''}}}}}}`;
+      let d;
+      try {d=await gridQuery('live-data-feed/series-state',query(true));} catch (err) {if(/HTTP (?:401|403|429)/.test(err.message))throw err;d=await gridQuery('live-data-feed/series-state',query(false));}
+      const stats=gridRows(d.seriesState,m);
+      if(match.id!==m.id)return null;
+      if(!stats){gridRetryAt=Date.now()+120000;return null;}
+      gridCache={matchId:m.id,at:Date.now(),data:stats};return stats;
+    } catch {gridRetryAt=Date.now()+120000;return null;}
+  })();
+  gridPending={matchId:m.id,promise:job};try{return await job;}finally{if(gridPending?.promise===job)gridPending=null;}
+}
+async function kdReply(filter='',top=false) {
+  const mId=match.id, stats=await getGridStats();
+  if(match.id!==mId)return 'Partida alterada. Consulte novamente.';
+  if(!stats) {
+    if(top)return 'Ainda não há estatísticas confiáveis para indicar o líder em eliminações.\n'+scoreReply(true);
+    return draftKDReply(filter);
+  }
+  const f=normalize(filter), rows=stats.rows.filter(p=>!f||normalize(p.team)===f||normalize(p.name)===f);
+  if(!rows.length)return 'Jogador não encontrado na tabela disponível.';
+  if(top){const p=[...rows].sort((a,b)=>b.kills-a.kills||a.deaths-b.deaths)[0];return `🔥 Líder em eliminações (mapa ${stats.mapNumber}): ${p.name} ${p.kills}/${p.deaths}\nNão representa MVP oficial.`;}
+  const lines=['📊 *K/D — ESTATÍSTICAS*',`Mapa ${stats.mapNumber} (última atualização disponível)`];
+  for(const team of ['FURIA',match.opponent]) {const group=rows.filter(p=>normalize(p.team)===normalize(team));if(!group.length)continue;lines.push('',`*${team}*`,...group.map(p=>`${p.name} ${p.kills}/${p.deaths}${p.adr!==null?' | ADR aprox. '+p.adr.toFixed(1):''}`));}
+  lines.push('','K/D = eliminações/mortes. ADR aproximado quando há dano e rounds disponíveis.',scoreReply(true));return lines.join('\n');
+}
+
 async function receberComandos(evento) {
   if (evento.type !== 'notify') return;
   for (const msg of evento.messages || []) {
@@ -440,7 +638,7 @@ async function receberComandos(evento) {
     const conteudo = msg.message?.ephemeralMessage?.message || msg.message;
     const text = (conteudo?.conversation || conteudo?.extendedTextMessage?.text || '').trim();
     const [cmd, ...args] = normalize(text).split(/\s+/);
-    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/kd','/round','/narracao','/mapas','/vetos'].includes(cmd)) continue;
+    if (!['/placar','/furia','/proximo','/resultado','/iniciar','/parar','/status','/ajuda','/socorro','/adr','/kd','/round','/narracao','/mapas','/vetos','/auto','/partida','/grid','/agenda','/lineup','/live','/resumo','/campeonato','/historico','/mvp','/comandos','/calma','/desespero','/confianca','/stats'].includes(cmd)) continue;
     const key = jid + ':' + msg.key.id;
     if (msg.key.id && handled.has(key)) continue;
     if (msg.key.id) { handled.add(key); if (handled.size > 1000) handled.delete(handled.values().next().value); }
@@ -453,7 +651,7 @@ async function receberComandos(evento) {
           else resposta = `Calma ${msg.pushName || 'torcedor'}, o fallen não vai aposentar esse ano`;
           break;
         }
-        case '/adr': case '/kd': resposta = await kdReply(args.join(' ')); break;
+        case '/adr': case '/kd': case '/stats': resposta = await kdReply(args.join(' ')); break;
         case '/placar': resposta = scoreReply(); break;
         case '/round': resposta = roundReply(); break;
         case '/narracao': {
@@ -464,15 +662,47 @@ async function receberComandos(evento) {
           resposta = 'Narração ' + (narration ? 'ativada.' : 'desativada.'); break;
         }
         case '/furia': case '/mapas': case '/vetos': resposta = await matchDetailsReply(cmd); break;
-        case '/proximo': resposta = '📅 *PRÓXIMOS JOGOS DA FURIA*\nConfira o calendário atualizado:\n' + teamUrl + '/proximas-partidas'; break;
+        case '/proximo': case '/agenda': resposta = await agendaReply(cmd === '/proximo'); break;
         case '/resultado': resposta = await recentReply(); break;
+        case '/historico': resposta = '🏆 Histórico da FURIA:\n' + teamUrl + '/resultados'; break;
         case '/iniciar':
         case '/parar':
           if (!msg.key.fromMe) { resposta = '🔒 Comando exclusivo do responsável pelo bot.'; break; }
           setMonitoring(cmd === '/iniciar');
           resposta = monitoring ? '🟢 Monitoramento da FURIA ativado!' : '🔴 Monitoramento da FURIA pausado!'; break;
-        case '/status': resposta = `🐆 *FURIA BOT v2.6*\nWhatsApp conectado\n${status}\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}`; break;
-        case '/ajuda': resposta = [ '🐆 *FURIA BOT — COMANDOS*', '', '/placar - Último placar recebido', '/furia - Placar, formato, fase, mapas e vetos', '/mapas - Mapas, escolhas e placares', '/vetos - Ordem dos vetos e escolhas', '/proximo - Calendário', '/resultado - Último resultado', '/adr ou /kd - K/D dos jogadores', '/adr furia - K/D da FURIA', '/adr fallen - K/D do FalleN', '/socorro - Suporte emocional', '/round - Último comentário e aviso recebido', '/narracao on ou off - Comentários junto ao placar (responsável)', '/iniciar - Ativar monitoramento (responsável)', '/parar - Pausar monitoramento (responsável)', '/status - Status do bot', '/ajuda - Lista de comandos' ].join('\n'); break;
+        case '/status': resposta = `🐆 *FURIA BOT v3.0*\nWhatsApp conectado\n${status}\n${monitoring ? 'Monitoramento ativo' : 'Monitoramento pausado'}\nModo automático: ${autoMode ? 'on' : 'off'}\nGRID: ${process.env.GRID_API_KEY ? 'chave configurada; acesso não confirmado' : 'sem chave'}`; break;
+        case '/auto': case '/partida': case '/grid': {
+          if (!msg.key.fromMe) { resposta = '🔒 Comando exclusivo do responsável pelo bot.'; break; }
+          if (cmd === '/auto') {
+            if (!['on','off'].includes(args[0])) { resposta = 'Use /auto on ou /auto off.'; break; }
+            autoMode = args[0] === 'on'; manualMatch = !autoMode; persist();
+            if (autoMode && monitoring) await discover(true);
+            resposta = 'Modo automático ' + (autoMode ? 'ativado.' : 'desativado.'); break;
+          }
+          if (cmd === '/partida') {
+            const id = extractId(args[0]);
+            if (!id) { resposta = 'Use /partida ID ou /partida LINK do DRAFT5.'; break; }
+            const m = await loadMatch(id);
+            if (!m) { resposta = 'Não consegui confirmar uma partida da FURIA nesse endereço.'; break; }
+            if (!adoptMatch(m, true)) { resposta = 'Seleção em processamento. Tente novamente.'; break; }
+            manualMatch = true; autoMode = false; seriesEnded = false; persist();
+            if (monitoring) connectDraft5();
+            resposta = 'Partida selecionada: FURIA x ' + match.opponent + '\n' + matchUrl; break;
+          }
+          if (!match.id) { resposta = 'Selecione uma partida primeiro.'; break; }
+          if (args[0] === 'auto') gridBinding = '';
+          else if (/^\d{1,20}$/.test(args[0] || '')) gridBinding = args[0];
+          else { resposta = 'Use /grid ID_DA_SERIE ou /grid auto.'; break; }
+          gridCache = null; gridRetryAt=0; persist(); resposta = 'Configuração GRID salva para esta partida.'; break;
+        }
+        case '/lineup': resposta = await lineupReply(); break;
+        case '/live': resposta = '📺 Transmissões disponíveis na página da partida:\n' + matchUrl; break;
+        case '/campeonato': resposta = match.event + '\n' + matchUrl; break;
+        case '/resumo': resposta = roundReply() + '\n\n' + formatMaps((await getMatchDetails()).details); break;
+        case '/mvp': resposta = await kdReply('', true); break;
+        case '/calma': resposta = 'Respira, torcedor. Um round de cada vez.'; break;
+        case '/desespero': case '/confianca': resposta = moodReply(cmd); break;
+        case '/ajuda': case '/comandos': resposta = helpReply(); break;
       }
     } catch { resposta = '⚠️ Não foi possível consultar o DRAFT5 agora.\n' + (['/adr','/kd','/placar','/furia','/round'].includes(cmd) ? scoreReply(true) : matchUrl); }
     if (resposta && connected && jid === groupId) {
@@ -491,12 +721,12 @@ async function connectWhatsApp() {
     if (sock !== client) return;
     const { connection, lastDisconnect, qr } = update;
     if (qr) { const img = await QRCode.toDataURL(qr); if (sock === client && !connected) { qrCode = img; status = 'Escaneie o QR Code'; } }
-    if (connection === 'open') { connected = true; qrCode = ''; status = 'WhatsApp conectado!'; if (monitoring) connectDraft5(); }
+    if (connection === 'open') { connected = true; qrCode = ''; status = 'WhatsApp conectado!'; if (monitoring) { if (autoMode && !manualMatch) discover(true).catch(() => {}); else connectDraft5(); } }
     if (connection === 'close') {
       connected = false; qrCode = ''; closeDraft5();
       const code = lastDisconnect?.error?.output?.statusCode;
       if ([DisconnectReason.loggedOut, DisconnectReason.connectionReplaced].includes(code)) {
-        monitoring = false; status = 'Sessão encerrada. É necessário reconectar.'; return;
+        monitoring = false; persist(); status = 'Sessão encerrada. É necessário reconectar.'; return;
       }
       status = 'Reconectando WhatsApp...'; scheduleReconnect();
     }
@@ -541,5 +771,5 @@ app.post('/start', (req,res) => {
 app.post('/stop', (req,res) => { setMonitoring(false); res.json({ok:true}); });
 app.use((error,req,res,next) => res.status(500).json({error:'Não foi possível concluir a operação.'}));
 app.listen(PORT,'0.0.0.0', () => console.log('FURIA Bot iniciado na porta ' + PORT));
-setInterval(() => { try { connectDraft5(); } catch { status = 'Falha ao iniciar conexão DRAFT5'; retryAt = Date.now()+15000; } }, 5000);
+setInterval(() => { try { if (autoMode && monitoring && !manualMatch) discover().catch(() => {}); if (manualMatch || !autoMode || match.id && lastDiscovery && !seriesEnded && matchConfirmed) connectDraft5(); } catch { status = 'Falha ao iniciar conexão DRAFT5'; retryAt = Date.now()+15000; } }, 5000);
 if (PASSWORD) connectWhatsApp().catch(() => { status = 'Falha ao conectar WhatsApp'; scheduleReconnect(); });
