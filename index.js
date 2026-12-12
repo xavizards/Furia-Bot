@@ -698,4 +698,80 @@ app.get('/testar-draft5', async (req, res) => {
 });
 
 
+app.get('/testar-socket', async (req, res) => {
+  const url =
+    'wss://api.draft5.gg/socket.io/?id=47830&EIO=4&transport=websocket';
+
+  const resultado = {
+    conectado: false,
+    socketIO: false,
+    fonte: 'DRAFT5',
+    partida: 47830,
+    eventos: [],
+    erros: []
+  };
+
+  const ws = new WebSocket(url);
+  let finalizado = false;
+
+  function finalizar() {
+    if (finalizado) return;
+    finalizado = true;
+
+    clearTimeout(timer);
+
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.close();
+    }
+
+    res.json(resultado);
+  }
+
+  const timer = setTimeout(finalizar, 30000);
+
+  ws.addEventListener('open', () => {
+    resultado.conectado = true;
+  });
+
+  ws.addEventListener('message', event => {
+    const dados = String(event.data);
+
+    if (dados.startsWith('0')) {
+      ws.send('40');
+      return;
+    }
+
+    if (dados === '2') {
+      ws.send('3');
+      return;
+    }
+
+    if (dados.startsWith('40')) {
+      resultado.socketIO = true;
+      return;
+    }
+
+    if (dados.startsWith('42')) {
+      if (resultado.eventos.length < 10) {
+        resultado.eventos.push(dados);
+      }
+    }
+
+    if (dados.startsWith('44')) {
+      resultado.erros.push('Conexao Socket.IO recusada');
+    }
+  });
+
+  ws.addEventListener('error', () => {
+    resultado.erros.push('Erro na conexao WebSocket');
+    finalizar();
+  });
+
+  ws.addEventListener('close', event => {
+    resultado.codigoFechamento = event.code;
+    finalizar();
+  });
+});
+
+
 
