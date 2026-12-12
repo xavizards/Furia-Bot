@@ -774,4 +774,163 @@ app.get('/testar-socket', async (req, res) => {
 });
 
 
+// ===== DRAFT5 LIVE =====
+
+const draft5Match = {
+  id: 47830,
+  event: 'PGL MAJOOOR',
+  opponent: 'THE ONE',
+  furiaIsTeamA: true,
+  maps: ['CACHE', 'DUST2', 'MIRAGE']
+};
+
+let draft5Socket = null;
+let draft5LastScore = '';
+let draft5LastEvent = 0;
+let draft5Scores = new Map();
+
+async function pollMatches() {
+  if (!monitoring || !connected || !groupId) {
+    if (draft5Socket) {
+      draft5Socket.close();
+      draft5Socket = null;
+    }
+    return;
+  }
+
+  if (draft5Socket) return;
+
+  status = 'Conectando ao DRAFT5...';
+
+  const ws = new WebSocket(
+    'wss://api.draft5.gg/socket.io/?id=' +
+    draft5Match.id +
+    '&EIO=4&transport=websocket'
+  );
+
+  draft5Socket = ws;
+  let queue = Promise.resolve();
+
+  ws.addEventListener('message', event => {
+    const raw = String(event.data);
+
+    if (raw.startsWith('0')) {
+      ws.send('40');
+      return;
+    }
+
+    if (raw === '2') {
+      ws.send('3');
+      return;
+    }
+
+    if (raw.startsWith('40')) {
+      status = 'DRAFT5 conectado. Aguardando rounds.';
+      return;
+    }
+
+    if (!raw.startsWith('42')) return;
+
+    queue = queue.then(async () => {
+      if (!monitoring || !connected ||
+          !groupId || draft5Socket !== ws) return;
+
+      const [type, data] = JSON.parse(raw.slice(2));
+
+      if (type !== 'update' || !data?.map?.name) return;
+
+      if (data.scoreA == null || data.scoreB == null) return;
+
+      const a = Number(data.scoreA);
+      const b = Number(data.scoreB);
+
+      if (!Number.isInteger(a) ||
+          !Number.isInteger(b) ||
+          a < 0 || b < 0) return;
+
+      const timestamp = Number(data.eventDate || 0);
+
+      if (timestamp && timestamp < draft5LastEvent) return;
+
+      const map = data.map.name
+        .replace(/^de_/, '')
+        .toUpperCase();
+
+      const mapIndex = draft5Match.maps.indexOf(map);
+
+      if (mapIndex < 0) return;
+
+      const furia = draft5Match.furiaIsTeamA ? a : b;
+      const enemy = draft5Match.furiaIsTeamA ? b : a;
+
+      const previous = draft5Scores.get(map);
+
+      if (previous &&
+          (furia < previous.furia ||
+           enemy < previous.enemy)) return;
+
+      draft5Scores.set(map, { furia, enemy });
+      draft5LastEvent = Math.max(draft5LastEvent, timestamp);
+
+      let mapsFuria = 0;
+      let mapsEnemy = 0;
+      let known = true;
+
+      for (const previousMap of
+           draft5Match.maps.slice(0, mapIndex)) {
+
+        const score = draft5Scores.get(previousMap);
+
+        if (!score ||
+            Math.max(score.furia, score.enemy) < 13 ||
+            Math.abs(score.furia - score.enemy) < 2) {
+          known = false;
+          continue;
+        }
+
+        if (score.furia > score.enemy) mapsFuria++;
+        else mapsEnemy++;
+      }
+
+      const message =
+        draft5Match.event + ' | ' +
+        (known ? sup(mapsFuria) : '?') +
+        'FURIA ' + furia +
+        ' x ' + enemy + ' ' +
+        draft5Match.opponent +
+        (known ? sup(mapsEnemy) : '?') +
+        ' | ' + map;
+
+      if (message === draft5LastScore) return;
+
+      draft5LastScore = message;
+
+      await sock.sendMessage(groupId, {
+        text: message
+      });
+
+      lastMessage = message;
+      status = 'DRAFT5 AO VIVO | ' + map;
+
+    }).catch(() => {
+      status = 'Erro ao processar evento DRAFT5.';
+    });
+  });
+
+  ws.addEventListener('error', () => {
+    status = 'Erro na conexão DRAFT5.';
+  });
+
+  ws.addEventListener('close', () => {
+    if (draft5Socket === ws) {
+      draft5Socket = null;
+      status = 'DRAFT5 desconectado.';
+    }
+  });
+}
+
+// ===== FIM DRAFT5 LIVE =====
+
+
+
 
